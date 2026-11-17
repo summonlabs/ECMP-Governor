@@ -35,8 +35,10 @@ endif()
 if(ECMP_ENABLE_ASAN)
   # MSVC AddressSanitizer requires the dynamic CRT and the sanitizer runtime.
   set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
-  add_compile_options(/fsanitize=address)
-  add_link_options(/fsanitize=address)
+  # Without debug information MSVC reports C5072, which /WX turns into a build
+  # failure in Release; /Zi and /DEBUG also give symbolized reports.
+  add_compile_options(/fsanitize=address /Zi)
+  add_link_options(/fsanitize=address /DEBUG)
   message(STATUS "ECMP Governor: AddressSanitizer requested (MSVC /fsanitize=address)")
 endif()
 

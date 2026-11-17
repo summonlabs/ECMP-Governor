@@ -1,13 +1,30 @@
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <optional>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
+#include "ecmp/client.hpp"
 #include "ecmp/ecmp.hpp"
+#include "ecmp/server.hpp"
 #include "test_framework.hpp"
+
+#if defined(_WIN32)
+#if !defined(WIN32_LEAN_AND_MEAN)
+#define WIN32_LEAN_AND_MEAN
+#endif
+#if !defined(NOMINMAX)
+#define NOMINMAX
+#endif
+// After the ecmp headers: <windows.h> defines ERROR, which is also a WireMessageId.
+#include <windows.h>
+#undef ERROR
+#endif
 
 namespace {
 
@@ -353,3 +370,60 @@ ECMP_TEST(test_notifications_require_upstream_authority) {
   ECMP_CHECK(rig.governor->notify_path_authority_change(notice).outcome ==
              Outcome::MALFORMED_REQUEST);
 }
+
+#if defined(_WIN32)
+ECMP_TEST(test_finished_sessions_release_their_threads) {
+  AlwaysAuthorized view;
+  EcmpGovernor governor(GovernorLimits{}, CoordinatorEpoch::from_value(1), &view);
+  CoordinatorServerOptions options;
+  options.autosave = false;
+  CoordinatorServer server(governor, options);
+  std::string error;
+  const bool started = server.start(error);
+  ECMP_REQUIRE(started);
+  std::thread accept_thread([&server]() { server.serve(); });
+  const std::uint16_t port = server.port();
+  // One complete session: connected, answered, closed and gone from the coordinator.
+  const auto serve_one = [&server, port]() {
+    {
+      std::string client_error;
+      std::optional<EcmpClient> client = EcmpClient::connect("127.0.0.1", port, 5000, client_error);
+      if (!client.has_value()) {
+        return false;
+      }
+      HelloResponseBody hello;
+      if (!client->hello(hello, client_error)) {
+        return false;
+      }
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (server.active_sessions() != 0) {
+      if (std::chrono::steady_clock::now() >= deadline) {
+        return false;
+      }
+      std::this_thread::yield();
+    }
+    return true;
+  };
+  const bool first_served = serve_one();
+  DWORD before = 0;
+  const bool counted_before = GetProcessHandleCount(GetCurrentProcess(), &before) != 0;
+  constexpr int kSessions = 200;
+  int served = 0;
+  for (int index = 0; index < kSessions; ++index) {
+    if (serve_one()) {
+      served += 1;
+    }
+  }
+  DWORD after = 0;
+  const bool counted_after = GetProcessHandleCount(GetCurrentProcess(), &after) != 0;
+  server.stop();
+  accept_thread.join();
+  ECMP_CHECK(first_served);
+  ECMP_CHECK(counted_before && counted_after);
+  ECMP_CHECK(served == kSessions);
+  // A retained session thread keeps its handle, so growth that tracks the session
+  // count is the defect.
+  ECMP_CHECK(after < before + 64);
+}
+#endif

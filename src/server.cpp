@@ -58,8 +58,13 @@ struct CoordinatorServer::Impl {
   std::mutex session_mutex;
   std::map<PublisherId, std::shared_ptr<Session>> by_publisher;
   std::vector<std::shared_ptr<Session>> live_sessions;
+  struct SessionThread {
+    std::thread thread;
+    // Set as the session thread's last act: it can then be joined and dropped.
+    std::shared_ptr<std::atomic<bool>> exited;
+  };
   std::mutex thread_mutex;
-  std::vector<std::thread> threads;
+  std::vector<SessionThread> threads;
   // One mutation and its autosave at a time: the durable store always reflects a
   // monotonically newer state and the coordinator remains a single writer.
   std::mutex mutate_mutex;
@@ -483,11 +488,26 @@ void CoordinatorServer::serve() {
       continue;
     }
     ++impl_->sessions;
-    std::thread thread([this, moved = std::move(*connection)]() mutable {
+    auto exited = std::make_shared<std::atomic<bool>>(false);
+    std::thread thread([this, exited, moved = std::move(*connection)]() mutable {
       impl_->handle_session(std::move(moved));
+      exited->store(true);
     });
     std::lock_guard<std::mutex> lock(impl_->thread_mutex);
-    impl_->threads.push_back(std::move(thread));
+    // Threads of sessions that have ended are joined and dropped here, so the
+    // coordinator does not keep a thread (and its handle) for every connection
+    // it ever served.
+    for (auto it = impl_->threads.begin(); it != impl_->threads.end();) {
+      if (it->exited->load()) {
+        if (it->thread.joinable()) {
+          it->thread.join();
+        }
+        it = impl_->threads.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    impl_->threads.push_back(Impl::SessionThread{std::move(thread), std::move(exited)});
   }
 }
 
@@ -505,9 +525,9 @@ void CoordinatorServer::stop() {
   }
   {
     std::lock_guard<std::mutex> lock(impl_->thread_mutex);
-    for (std::thread& thread : impl_->threads) {
-      if (thread.joinable()) {
-        thread.join();
+    for (Impl::SessionThread& entry : impl_->threads) {
+      if (entry.thread.joinable()) {
+        entry.thread.join();
       }
     }
     impl_->threads.clear();
