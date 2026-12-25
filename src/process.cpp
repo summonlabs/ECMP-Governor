@@ -2,6 +2,7 @@
 
 #include <array>
 #include <string>
+#include <vector>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -34,8 +35,8 @@ std::wstring quote_argument(const std::string& argument) {
   if (!needs_quotes) {
     return widen(argument);
   }
-  std::wstring out;
-  out.push_back(L'"');
+  std::string out;
+  out.push_back('"');
   std::size_t backslashes = 0;
   for (const char character : argument) {
     if (character == '\\') {
@@ -43,18 +44,19 @@ std::wstring quote_argument(const std::string& argument) {
       continue;
     }
     if (character == '"') {
-      out.append(backslashes * 2 + 1, L'\\');
-      out.push_back(L'"');
+      out.append(backslashes * 2 + 1, '\\');
+      out.push_back('"');
       backslashes = 0;
       continue;
     }
-    out.append(backslashes, L'\\');
+    out.append(backslashes, '\\');
     backslashes = 0;
-    out.push_back(static_cast<wchar_t>(static_cast<unsigned char>(character)));
+    out.push_back(character);
   }
-  out.append(backslashes * 2, L'\\');
-  out.push_back(L'"');
-  return out;
+  out.append(backslashes * 2, '\\');
+  out.push_back('"');
+  // Converted as a whole: a character may take several bytes.
+  return widen(out);
 }
 
 }  // namespace
@@ -62,6 +64,29 @@ std::wstring quote_argument(const std::string& argument) {
 
 struct LocalProcess::Impl {
 #ifdef _WIN32
+  Impl() = default;
+  Impl(const Impl&) = delete;
+  Impl& operator=(const Impl&) = delete;
+  // Runs for a replaced process as well: assigning over a running child ends it.
+  ~Impl() {
+    if (read_pipe != nullptr) {
+      ::CloseHandle(read_pipe);
+    }
+    if (nul_stdin != nullptr) {
+      ::CloseHandle(nul_stdin);
+    }
+    if (thread != nullptr) {
+      ::CloseHandle(thread);
+    }
+    if (process != nullptr) {
+      if (!exited) {
+        (void)::TerminateProcess(process, 1);
+        (void)::WaitForSingleObject(process, INFINITE);
+      }
+      ::CloseHandle(process);
+    }
+  }
+
   HANDLE process = nullptr;
   HANDLE thread = nullptr;
   HANDLE read_pipe = nullptr;
@@ -76,28 +101,7 @@ struct LocalProcess::Impl {
 
 LocalProcess::LocalProcess() : impl_(std::make_unique<Impl>()) {}
 
-LocalProcess::~LocalProcess() {
-#ifdef _WIN32
-  if (impl_) {
-    if (impl_->read_pipe != nullptr) {
-      ::CloseHandle(impl_->read_pipe);
-    }
-    if (impl_->nul_stdin != nullptr) {
-      ::CloseHandle(impl_->nul_stdin);
-    }
-    if (impl_->thread != nullptr) {
-      ::CloseHandle(impl_->thread);
-    }
-    if (impl_->process != nullptr) {
-      if (!impl_->exited) {
-        (void)::TerminateProcess(impl_->process, 1);
-        (void)::WaitForSingleObject(impl_->process, INFINITE);
-      }
-      ::CloseHandle(impl_->process);
-    }
-  }
-#endif
-}
+LocalProcess::~LocalProcess() = default;
 
 LocalProcess::LocalProcess(LocalProcess&& other) noexcept : impl_(std::move(other.impl_)) {}
 
@@ -138,20 +142,42 @@ std::optional<LocalProcess> LocalProcess::spawn(const Options& options, std::str
     command_line += quote_argument(argument);
   }
 
-  STARTUPINFOW startup{};
-  startup.cb = sizeof(startup);
-  startup.dwFlags = STARTF_USESTDHANDLES;
-  startup.hStdOutput = write_pipe;
-  startup.hStdError = write_pipe;
-  startup.hStdInput = nul_stdin;
+  STARTUPINFOEXW startup{};
+  startup.StartupInfo.cb = sizeof(startup);
+  startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+  startup.StartupInfo.hStdOutput = write_pipe;
+  startup.StartupInfo.hStdError = write_pipe;
+  startup.StartupInfo.hStdInput = nul_stdin;
+  // The child inherits its own three streams and nothing else.  A pipe of another
+  // child or a socket of this process would otherwise stay open for as long as this
+  // child lives, and its reader would never see the end.
+  std::array<HANDLE, 2> inherited{write_pipe, nul_stdin};
+  const DWORD inherited_count = nul_stdin == INVALID_HANDLE_VALUE ? 1 : 2;
+  SIZE_T attribute_bytes = 0;
+  (void)::InitializeProcThreadAttributeList(nullptr, 1, 0, &attribute_bytes);
+  std::vector<unsigned char> attribute_memory(attribute_bytes);
+  startup.lpAttributeList =
+      reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attribute_memory.data());
+  const bool initialized = ::InitializeProcThreadAttributeList(startup.lpAttributeList, 1, 0,
+                                                               &attribute_bytes) != FALSE;
   PROCESS_INFORMATION information{};
   const std::wstring working_directory = widen(options.working_directory);
-  const BOOL created = ::CreateProcessW(
-      nullptr, command_line.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr,
-      working_directory.empty() ? nullptr : working_directory.c_str(), &startup, &information);
+  const bool created =
+      initialized &&
+      ::UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                  inherited.data(), inherited_count * sizeof(HANDLE), nullptr,
+                                  nullptr) != FALSE &&
+      ::CreateProcessW(nullptr, command_line.data(), nullptr, nullptr, TRUE,
+                       CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr,
+                       working_directory.empty() ? nullptr : working_directory.c_str(),
+                       &startup.StartupInfo, &information) != FALSE;
+  const DWORD create_error = ::GetLastError();
+  if (initialized) {
+    ::DeleteProcThreadAttributeList(startup.lpAttributeList);
+  }
   (void)::CloseHandle(write_pipe);
-  if (created == FALSE) {
-    error = "CreateProcess failed with error " + std::to_string(::GetLastError());
+  if (!created) {
+    error = "CreateProcess failed with error " + std::to_string(create_error);
     (void)::CloseHandle(read_pipe);
     if (nul_stdin != INVALID_HANDLE_VALUE) {
       (void)::CloseHandle(nul_stdin);
@@ -253,7 +279,22 @@ int LocalProcess::wait_for_exit() {
   if (!valid()) {
     return -1;
   }
-  (void)::WaitForSingleObject(impl_->process, INFINITE);
+  // The output is taken in while waiting: a child that has filled the pipe would
+  // never come to its end.
+  while (::WaitForSingleObject(impl_->process, 10) == WAIT_TIMEOUT) {
+    DWORD available = 0;
+    while (!impl_->eof &&
+           ::PeekNamedPipe(impl_->read_pipe, nullptr, 0, nullptr, &available, nullptr) != FALSE &&
+           available > 0) {
+      std::array<char, 4096> chunk{};
+      DWORD read = 0;
+      if (::ReadFile(impl_->read_pipe, chunk.data(), static_cast<DWORD>(chunk.size()), &read,
+                     nullptr) == FALSE) {
+        break;
+      }
+      impl_->buffer.append(chunk.data(), read);
+    }
+  }
   DWORD code = 0;
   (void)::GetExitCodeProcess(impl_->process, &code);
   impl_->exited = true;

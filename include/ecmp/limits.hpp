@@ -9,9 +9,8 @@ namespace ecmp {
 inline constexpr std::uint32_t kAbsoluteMaxBuckets = 1u << 20;
 
 // Every field below is a live limit: each one is consulted on the path it
-// bounds.  A zero value disables the capability it bounds (for example
-// max_groups == 0 rejects every group creation) rather than acting as
-// "unlimited".
+// bounds.  Zero never means "unlimited": is_coherent refuses a zero limit, and the
+// governor does not start with limits that are not coherent.
 struct GovernorLimits {
   std::uint32_t max_groups = 100000;
   std::uint32_t max_members_per_group = 64;

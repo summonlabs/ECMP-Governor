@@ -23,11 +23,16 @@ class EcmpClient {
   EcmpClient(const EcmpClient&) = delete;
   EcmpClient& operator=(const EcmpClient&) = delete;
 
+  // Only the loopback interface is supported: any other host is refused.
+  // `deadline_ms` bounds the wait for each answer; 0 means unlimited.
   [[nodiscard]] static std::optional<EcmpClient> connect(const std::string& host,
                                                         std::uint16_t port,
                                                         std::uint32_t deadline_ms,
                                                         std::string& error);
 
+  // False once the connection is closed.  An exchange that breaks off (no answer in
+  // time, a transport failure, an answer to something else) closes it, so that a
+  // late answer is never taken for the answer to a later request.
   [[nodiscard]] bool valid() const noexcept;
   [[nodiscard]] bool hello(HelloResponseBody& out, std::string& error);
   [[nodiscard]] bool register_publisher(const PublisherRegistration& registration,

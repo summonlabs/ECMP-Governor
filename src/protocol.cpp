@@ -14,7 +14,70 @@ namespace {
 constexpr std::string_view kWireIntegrityDomain = "ecmp.wire.v1";
 constexpr std::uint8_t kMagic[4] = {'E', 'C', 'M', 'P'};
 constexpr std::size_t kMaxTextBytes = 256;
-constexpr std::size_t kMaxSubjectBytes = 64;
+// The longest subject is a rendered DESTINATION scope of 139 characters.
+constexpr std::size_t kMaxSubjectBytes = 256;
+constexpr std::size_t kMaxExplanationBytes = 65536;
+constexpr std::string_view kExplanationCut = "EXPLANATION_LIMIT truncated=true\n";
+
+// Never sends a text that the decoder has to refuse together with its message.
+std::string_view bounded(std::string_view text, std::size_t limit) {
+  return text.substr(0, limit);
+}
+
+// The generations a mutation expects follow its semantic fields, and only when
+// the caller bound any: a mask of the present ones, then their values.
+void encode_expected(Encoder& encoder, const AuthorityContext& authority) {
+  const unsigned mask = (authority.expected_membership.has_value() ? 1u : 0u) |
+                        (authority.expected_assignment.has_value() ? 2u : 0u) |
+                        (authority.expected_authority.has_value() ? 4u : 0u);
+  if (mask == 0) {
+    return;
+  }
+  encoder.u8(static_cast<std::uint8_t>(mask));
+  if (authority.expected_membership.has_value()) {
+    encoder.u64(authority.expected_membership->value());
+  }
+  if (authority.expected_assignment.has_value()) {
+    encoder.u64(authority.expected_assignment->value());
+  }
+  if (authority.expected_authority.has_value()) {
+    encoder.u64(authority.expected_authority->value());
+  }
+}
+
+// Reads the end of a mutation payload, with or without expected generations.
+bool decode_expected(Decoder& decoder, AuthorityContext& out) {
+  out.expected_membership.reset();
+  out.expected_assignment.reset();
+  out.expected_authority.reset();
+  if (decoder.at_end()) {
+    return true;
+  }
+  std::uint8_t mask = 0;
+  if (!decoder.u8(mask) || mask == 0 || mask > 7) {
+    return false;
+  }
+  std::uint64_t value = 0;
+  if ((mask & 1u) != 0) {
+    if (!decoder.u64(value)) {
+      return false;
+    }
+    out.expected_membership = MembershipGeneration::from_value(value);
+  }
+  if ((mask & 2u) != 0) {
+    if (!decoder.u64(value)) {
+      return false;
+    }
+    out.expected_assignment = AssignmentGeneration::from_value(value);
+  }
+  if ((mask & 4u) != 0) {
+    if (!decoder.u64(value)) {
+      return false;
+    }
+    out.expected_authority = AuthorityGeneration::from_value(value);
+  }
+  return decoder.at_end();
+}
 
 void encode_ids(Encoder& encoder, const PathId& path, const ECMPMemberId& member) {
   encoder.raw(path.bytes());
@@ -326,7 +389,7 @@ WireDefect decode_frame(std::span<const std::uint8_t> bytes, const GovernorLimit
   if (!is_known_message(raw_message)) {
     return WireDefect::UNKNOWN_MESSAGE;
   }
-  if (reserved != 0) {
+  if (flags != 0 || reserved != 0) {
     return WireDefect::RESERVED_NOT_ZERO;
   }
   if (payload_length > limits.max_frame_bytes) {
@@ -558,7 +621,7 @@ void encode_condition_list(Encoder& encoder, const ConditionList& conditions) {
   encoder.u32(static_cast<std::uint32_t>(conditions.entries().size()));
   for (const Condition& condition : conditions.entries()) {
     encoder.u32(static_cast<std::uint32_t>(condition.code));
-    encoder.text(condition.subject);
+    encoder.text(bounded(condition.subject, kMaxSubjectBytes));
     encoder.u64(condition.observed);
     encoder.u64(condition.expected);
   }
@@ -573,6 +636,7 @@ bool decode_condition_list(Decoder& decoder, const GovernorLimits& limits, Condi
   if (count > limits.max_explanation_entries) {
     return false;
   }
+  std::vector<Condition> entries;
   for (std::uint32_t index = 0; index < count; ++index) {
     std::uint32_t code = 0;
     std::string subject;
@@ -587,13 +651,20 @@ bool decode_condition_list(Decoder& decoder, const GovernorLimits& limits, Condi
     condition.subject = std::move(subject);
     condition.observed = observed;
     condition.expected = expected;
-    out.add(std::move(condition));
+    entries.push_back(std::move(condition));
   }
   bool truncated = false;
   if (!decoder.boolean(truncated)) {
     return false;
   }
-  (void)truncated;
+  // A list that was cut is full: adding to it again marks it as truncated.
+  out = ConditionList(truncated ? count : limits.max_explanation_entries);
+  for (Condition& condition : entries) {
+    out.add(std::move(condition));
+  }
+  if (truncated) {
+    out.add(Condition{});
+  }
   return true;
 }
 
@@ -722,7 +793,7 @@ bool decode_group_summary(Decoder& decoder, const GovernorLimits& limits, GroupS
     return false;
   }
   std::uint32_t bits = 0;
-  if (!decoder.u32(bits)) {
+  if (!decoder.u32(bits) || bits >= (1u << kCurrentnessCauseCount)) {
     return false;
   }
   out.currentness = Currentness::from_bits(bits);
@@ -821,7 +892,7 @@ bool decode_group_snapshot(Decoder& decoder, const GovernorLimits& limits, Group
     return false;
   }
   std::uint32_t bits = 0;
-  if (!decoder.u32(bits)) {
+  if (!decoder.u32(bits) || bits >= (1u << kCurrentnessCauseCount)) {
     return false;
   }
   out.currentness = Currentness::from_bits(bits);
@@ -946,6 +1017,7 @@ bool decode_group_snapshot(Decoder& decoder, const GovernorLimits& limits, Group
     return false;
   }
   out.semantic_digest = Digest::from_bytes(digest);
+  out.pending_plan.reset();
   bool has_plan = false;
   if (!decoder.boolean(has_plan)) {
     return false;
@@ -963,7 +1035,7 @@ bool decode_group_snapshot(Decoder& decoder, const GovernorLimits& limits, Group
 void encode_mutation_result(Encoder& encoder, const MutationResult& result) {
   encoder.u32(static_cast<std::uint32_t>(result.outcome));
   encode_condition_list(encoder, result.conditions);
-  encoder.text(result.detail);
+  encoder.text(bounded(result.detail, kMaxTextBytes));
   encoder.boolean(result.group.has_value());
   if (result.group.has_value()) {
     encode_group_summary(encoder, *result.group);
@@ -975,6 +1047,8 @@ void encode_mutation_result(Encoder& encoder, const MutationResult& result) {
 }
 
 bool decode_mutation_result(Decoder& decoder, const GovernorLimits& limits, MutationResult& out) {
+  // Nothing of an earlier answer in the same object survives.
+  out = MutationResult{};
   std::uint32_t outcome = 0;
   if (!decoder.u32(outcome)) {
     return false;
@@ -1067,7 +1141,17 @@ bool decode_payload(std::span<const std::uint8_t> bytes, const GovernorLimits& l
 std::vector<std::uint8_t> encode_explain_response(const ExplainResponseBody& body) {
   Encoder encoder;
   encoder.boolean(body.found);
-  encoder.text(body.text);
+  if (body.text.size() <= kMaxExplanationBytes) {
+    encoder.text(body.text);
+  } else {
+    // Whole lines, and the marker that tells the reader about the rest.
+    std::string text = body.text.substr(0, kMaxExplanationBytes - kExplanationCut.size());
+    if (const std::size_t line = text.rfind('\n'); line != std::string::npos) {
+      text.resize(line + 1);
+    }
+    text += kExplanationCut;
+    encoder.text(text);
+  }
   return encoder.take();
 }
 
@@ -1077,7 +1161,7 @@ bool decode_explain_response(std::span<const std::uint8_t> bytes, const Governor
   if (!decoder.boolean(out.found)) {
     return false;
   }
-  if (!decoder.text(out.text, 65536)) {
+  if (!decoder.text(out.text, kMaxExplanationBytes)) {
     return false;
   }
   return decoder.at_end();
@@ -1260,6 +1344,7 @@ std::vector<std::uint8_t> encode_payload(const AddMemberRequest& request) {
   Encoder encoder;
   encoder.raw(request.group.bytes());
   encode_member_spec(encoder, request.member);
+  encode_expected(encoder, request.authority);
   return encoder.take();
 }
 
@@ -1274,13 +1359,14 @@ bool decode_payload(std::span<const std::uint8_t> bytes, const GovernorLimits& l
   if (!decode_member_spec(decoder, limits, out.member)) {
     return false;
   }
-  return decoder.at_end();
+  return decode_expected(decoder, out.authority);
 }
 
 std::vector<std::uint8_t> encode_payload(const RemoveMemberRequest& request) {
   Encoder encoder;
   encoder.raw(request.group.bytes());
   encoder.raw(request.member.bytes());
+  encode_expected(encoder, request.authority);
   return encoder.take();
 }
 
@@ -1296,7 +1382,7 @@ bool decode_payload(std::span<const std::uint8_t> bytes, const GovernorLimits& l
     return false;
   }
   out.member = ECMPMemberId::from_bytes(raw);
-  return decoder.at_end();
+  return decode_expected(decoder, out.authority);
 }
 
 std::vector<std::uint8_t> encode_payload(const SetMemberEnabledRequest& request) {
@@ -1304,6 +1390,7 @@ std::vector<std::uint8_t> encode_payload(const SetMemberEnabledRequest& request)
   encoder.raw(request.group.bytes());
   encoder.raw(request.member.bytes());
   encoder.boolean(request.enabled);
+  encode_expected(encoder, request.authority);
   return encoder.take();
 }
 
@@ -1322,7 +1409,7 @@ bool decode_payload(std::span<const std::uint8_t> bytes, const GovernorLimits& l
   if (!decoder.boolean(out.enabled)) {
     return false;
   }
-  return decoder.at_end();
+  return decode_expected(decoder, out.authority);
 }
 
 std::vector<std::uint8_t> encode_payload(const MembershipSetRequest& request) {
@@ -1332,6 +1419,7 @@ std::vector<std::uint8_t> encode_payload(const MembershipSetRequest& request) {
   for (const MemberSpec& spec : request.members) {
     encode_member_spec(encoder, spec);
   }
+  encode_expected(encoder, request.authority);
   return encoder.take();
 }
 
@@ -1359,7 +1447,7 @@ bool decode_payload(std::span<const std::uint8_t> bytes, const GovernorLimits& l
     }
     out.members.push_back(std::move(spec));
   }
-  return decoder.at_end();
+  return decode_expected(decoder, out.authority);
 }
 
 std::vector<std::uint8_t> encode_payload(const RevalidateGroupRequest& request) {
@@ -1378,6 +1466,7 @@ std::vector<std::uint8_t> encode_payload(const RevalidateGroupRequest& request) 
   if (request.multipath_generation.has_value()) {
     encoder.u64(request.multipath_generation->value());
   }
+  encode_expected(encoder, request.authority);
   return encoder.take();
 }
 
@@ -1397,7 +1486,6 @@ bool decode_payload(std::span<const std::uint8_t> bytes, const GovernorLimits& l
     return false;
   }
   out.members.clear();
-  out.members.reserve(count);
   for (std::uint32_t index = 0; index < count; ++index) {
     MemberRevalidation update;
     if (!decoder.fixed16(raw)) {
@@ -1432,8 +1520,10 @@ bool decode_payload(std::span<const std::uint8_t> bytes, const GovernorLimits& l
       return false;
     }
     out.multipath_generation = MultipathSetGeneration::from_value(generation);
+  } else {
+    out.multipath_generation.reset();
   }
-  return decoder.at_end();
+  return decode_expected(decoder, out.authority);
 }
 
 std::vector<std::uint8_t> encode_payload(const RebalancePlanRequest& request) {
@@ -1443,6 +1533,7 @@ std::vector<std::uint8_t> encode_payload(const RebalancePlanRequest& request) {
   for (const MemberSpec& spec : request.target_members) {
     encode_member_spec(encoder, spec);
   }
+  encode_expected(encoder, request.authority);
   return encoder.take();
 }
 
@@ -1470,13 +1561,14 @@ bool decode_payload(std::span<const std::uint8_t> bytes, const GovernorLimits& l
     }
     out.target_members.push_back(std::move(spec));
   }
-  return decoder.at_end();
+  return decode_expected(decoder, out.authority);
 }
 
 std::vector<std::uint8_t> encode_payload(const RebalanceCommitRequest& request) {
   Encoder encoder;
   encoder.raw(request.group.bytes());
   encoder.raw(request.plan.bytes());
+  encode_expected(encoder, request.authority);
   return encoder.take();
 }
 
@@ -1491,13 +1583,14 @@ bool decode_payload(std::span<const std::uint8_t> bytes, const GovernorLimits& l
   if (!decode_plan_id(decoder, out.plan)) {
     return false;
   }
-  return decoder.at_end();
+  return decode_expected(decoder, out.authority);
 }
 
 std::vector<std::uint8_t> encode_payload(const RebalanceAbortRequest& request) {
   Encoder encoder;
   encoder.raw(request.group.bytes());
   encoder.raw(request.plan.bytes());
+  encode_expected(encoder, request.authority);
   return encoder.take();
 }
 
@@ -1512,13 +1605,14 @@ bool decode_payload(std::span<const std::uint8_t> bytes, const GovernorLimits& l
   if (!decode_plan_id(decoder, out.plan)) {
     return false;
   }
-  return decoder.at_end();
+  return decode_expected(decoder, out.authority);
 }
 
 std::vector<std::uint8_t> encode_payload(const GroupAdminRequest& request) {
   Encoder encoder;
   encoder.raw(request.group.bytes());
   encoder.raw(request.successor.bytes());
+  encode_expected(encoder, request.authority);
   return encoder.take();
 }
 
@@ -1534,7 +1628,7 @@ bool decode_payload(std::span<const std::uint8_t> bytes, const GovernorLimits& l
     return false;
   }
   out.successor = ECMPGroupId::from_bytes(raw);
-  return decoder.at_end();
+  return decode_expected(decoder, out.authority);
 }
 
 std::vector<std::uint8_t> encode_payload(const PathAuthorityChangeNotice& notice) {
@@ -1721,7 +1815,6 @@ bool decode_list_groups_response(std::span<const std::uint8_t> bytes, const Gove
     return false;
   }
   out.groups.clear();
-  out.groups.reserve(count);
   for (std::uint32_t index = 0; index < count; ++index) {
     GroupSummary summary;
     if (!decode_group_summary(decoder, limits, summary)) {
@@ -1755,7 +1848,7 @@ std::vector<std::uint8_t> encode_error_body(const ErrorBody& body) {
   Encoder encoder;
   encoder.u32(static_cast<std::uint32_t>(body.code));
   encoder.u32(static_cast<std::uint32_t>(body.outcome));
-  encoder.text(body.detail);
+  encoder.text(bounded(body.detail, kMaxTextBytes));
   return encoder.take();
 }
 

@@ -125,9 +125,10 @@ inline constexpr std::size_t kWireOverheadBytes = kWireHeaderBytes + kWireTagByt
                                       const GovernorLimits& limits, Envelope& out);
 
 // --- payload codecs ---------------------------------------------------------
-// Each request payload carries only the semantic fields; the authority context
-// travels in the envelope.  Every decoder rejects trailing bytes and every
-// out-of-range enum value.
+// Each request payload carries the semantic fields; the authority context travels
+// in the envelope, except the expected generations: they follow the semantic
+// fields of a group mutation when the caller bound any.  Every decoder rejects
+// trailing bytes and every out-of-range enum value.
 
 [[nodiscard]] std::vector<std::uint8_t> encode_payload(const ExplainRequest& request);
 [[nodiscard]] bool decode_payload(std::span<const std::uint8_t> bytes,

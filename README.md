@@ -199,9 +199,11 @@ When the eligible set changes from A to B, ECMP Governor computes the
 
     churn = bucket_count - sum over members of min(previous_share, target_share)
 
-Each member keeps as many of its own lowest-numbered buckets as its target share
-allows; freed buckets are handed out in ascending bucket order to members in
-canonical order until every deficit is satisfied. Among all minimum-churn
+Each member keeps as many of its own buckets as its target share allows; freed
+buckets are handed out in ascending bucket order to members in canonical order until
+every deficit is satisfied. A member above its target share gives a bucket up as soon
+as that puts a canonically smaller member there, and otherwise as late as possible,
+so its lowest-numbered buckets stay. Among all minimum-churn
 assignments the result is the lexicographically smallest owner vector.
 
 The guarantee is checked against independent methods in the same test run:
@@ -382,10 +384,11 @@ There are no warning suppressions for first-party code.
 
     ctest --test-dir build --output-on-failure
 
-Ten CTest entries cover: core identities, codecs, digests and both rebalance
+Fourteen CTest entries cover: core identities, codecs, digests and both rebalance
 oracles; governor semantics; persistence corruption; protocol framing; randomised
 property schedules and deterministic races; adversarial input; scale; real
-distributed process proofs; and both examples. There are no test timeouts, no
+distributed process proofs; both examples; and, in the four contract programs, one
+case for each promise of this document that was once broken. There are no test timeouts, no
 retries and no watchdogs: a hanging test is a defect. The only bounded waits are
 internal, and exhausting one produces an explicit failed assertion.
 
@@ -478,8 +481,9 @@ These are machine and build observations for this host, not product claims.
   checked counters. Exhaustion is refused with GENERATION_EXHAUSTED (2^64 semantic
   changes would be required to observe it); the unit tests verify the non-wrapping
   arithmetic directly.
-- **Platform.** 1.0.0 is validated on Windows x64 only. The portable core is C++20
-  with no OS headers, but no non-Windows build is claimed or tested.
+- **Platform.** 1.0.0 is validated on Windows x64 only. The portable core is C++20;
+  only the store calls Win32, to flush and replace its file. No non-Windows build is
+  claimed or tested.
 - **Representation versions are independent of the product version.** Wire version,
   persistence format version, digest encoding version and assignment algorithm
   version do not change merely because the product version changes.

@@ -38,7 +38,17 @@ class TcpConnection {
   [[nodiscard]] bool send_all(std::span<const std::uint8_t> bytes, std::string& error);
   [[nodiscard]] ReceiveStatus receive_exactly(std::span<std::uint8_t> out,
                                               std::uint32_t deadline_ms, std::string& error);
-  // Cancels a blocking read from another thread and releases the socket.
+  // Waits without a bound until the peer has sent something or the connection has
+  // ended.  Nothing is consumed.
+  [[nodiscard]] ReceiveStatus wait_for_data(std::string& error);
+  // Bounds every later send: a peer that never reads cannot block the sender for
+  // ever.  0 means unlimited.
+  void set_send_budget(std::uint32_t budget_ms);
+  // Ends the sending direction only: the peer reads everything sent so far and
+  // then the end of the stream.
+  void finish_sending();
+  // Cancels a blocking read or send from another thread.  The socket itself is
+  // released by close().
   void shutdown();
   void close();
   [[nodiscard]] std::uint16_t local_port() const;
@@ -80,6 +90,7 @@ class TcpListener {
 // Framed transport helpers.  `read_frame` reads exactly one frame using the
 // declared frame length, rejects an over-long or malformed header before
 // allocating anything, and fails with PEER_TIMEOUT when the peer stops mid-frame.
+// `deadline_ms` bounds the whole frame; 0 means unlimited.
 [[nodiscard]] WireDefect read_frame(TcpConnection& connection, const GovernorLimits& limits,
                                     std::uint32_t deadline_ms, Envelope& out, std::string& error);
 [[nodiscard]] bool write_frame(TcpConnection& connection, const Envelope& envelope,

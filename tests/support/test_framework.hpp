@@ -65,7 +65,15 @@ std::string stringify(const T& value) {
 
 inline std::string stringify(bool value) { return value ? "true" : "false"; }
 
-inline int run_all(const char* suite) {
+// Runs every test, or the one that is named.
+inline int run_all(const char* suite, const std::string& only = {}) {
+  if (!only.empty()) {
+    std::erase_if(registry(), [&only](const TestCase& test) { return test.name != only; });
+    if (registry().empty()) {
+      std::cout << "no such test: " << only << "\n";
+      return 2;
+    }
+  }
   std::cout << "suite " << suite << " tests=" << registry().size() << "\n";
   for (const TestCase& test : registry()) {
     g_current = test.name;

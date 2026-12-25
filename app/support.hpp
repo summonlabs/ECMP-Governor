@@ -26,7 +26,8 @@ namespace ecmp::app {
 //
 // The coordinator loads the file once at start-up and then maintains the view in
 // memory: upstream facts arriving over the wire are applied to the view before the
-// governor re-observes, so the governor always reacts to an observation.
+// governor re-observes, so the governor always reacts to an observation.  A fact
+// that is not newer than what the view already holds changes nothing.
 class SyntheticUpstreamView final : public IPathAuthorityView,
                                     public IMultipathSetView,
                                     public UpstreamNoticeHook {
@@ -66,8 +67,21 @@ class SyntheticUpstreamView final : public IPathAuthorityView,
 // Deterministic command line helpers shared by the applications.
 [[nodiscard]] std::optional<std::string> find_option(const std::vector<std::string>& arguments,
                                                      const std::string& name);
+// The value of a numeric option, or `fallback` when the option is absent.  A value
+// that is not a whole decimal number in [minimum, maximum] is never replaced by the
+// fallback: it is reported and the program ends with exit code 2.
 [[nodiscard]] std::uint64_t option_u64(const std::vector<std::string>& arguments,
-                                       const std::string& name, std::uint64_t fallback);
+                                       const std::string& name, std::uint64_t fallback,
+                                       std::uint64_t minimum = 0,
+                                       std::uint64_t maximum = 0xFFFFFFFFFFFFFFFFull);
 [[nodiscard]] bool has_flag(const std::vector<std::string>& arguments, const std::string& name);
+
+// Checks the arguments from index `first` on: only the named options (each followed by
+// a value) and the named flags, none of them twice.  Returns an empty string, or what
+// is wrong.
+[[nodiscard]] std::string check_arguments(const std::vector<std::string>& arguments,
+                                          std::size_t first,
+                                          const std::vector<std::string>& options,
+                                          const std::vector<std::string>& flags);
 
 }  // namespace ecmp::app

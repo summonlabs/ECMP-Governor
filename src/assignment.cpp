@@ -90,47 +90,56 @@ RebalanceComputation compute_rebalance(const BucketAssignment& previous,
   result.assignment.owners.assign(bucket_count, ECMPMemberId{});
 
   const std::vector<std::uint32_t> target = balanced_bucket_counts(bucket_count, member_count);
-  std::vector<std::uint32_t> kept(member_count, 0);
   std::vector<MoveReason> release_reason(bucket_count, MoveReason::INITIAL_ASSIGNMENT);
 
-  // Retention phase.  Every member keeps as many of its own lowest numbered
-  // buckets as its target share allows; that retention is exactly
-  // min(previous_share, target_share), hence the total number of moved buckets is
-  // the minimum possible.
-  for (std::uint32_t bucket = 0; bucket < bucket_count; ++bucket) {
-    if (bucket >= previous.owners.size()) {
-      break;
-    }
-    const ECMPMemberId previous_owner = previous.owners[bucket];
-    if (previous_owner.is_nil()) {
+  std::vector<std::uint32_t> owner_index(bucket_count, member_count);
+  std::vector<std::uint32_t> keep(member_count, 0);
+  for (std::uint32_t bucket = 0; bucket < bucket_count && bucket < previous.owners.size();
+       ++bucket) {
+    if (previous.owners[bucket].is_nil()) {
       continue;
     }
-    const std::uint32_t index = find_member(canonical_members, previous_owner);
-    if (index == member_count) {
+    owner_index[bucket] = find_member(canonical_members, previous.owners[bucket]);
+    if (owner_index[bucket] == member_count) {
       release_reason[bucket] = MoveReason::OWNER_REMOVED;
-      continue;
-    }
-    if (kept[index] < target[index]) {
-      result.assignment.owners[bucket] = previous_owner;
-      ++kept[index];
     } else {
-      release_reason[bucket] = MoveReason::OWNER_OVER_QUOTA;
+      ++keep[owner_index[bucket]];
     }
   }
 
-  // Fill phase.  Free buckets are handed out in ascending bucket order to
-  // members in canonical order until every deficit is satisfied.  This is the
-  // lexicographically smallest minimum-churn completion.
-  std::uint32_t cursor = 0;
+  // Every member keeps exactly min(previous_share, target_share) of its buckets,
+  // hence the total number of moved buckets is the minimum possible.
+  std::vector<std::uint32_t> surplus(member_count, 0);
+  std::vector<std::uint32_t> deficit(member_count, 0);
   for (std::uint32_t index = 0; index < member_count; ++index) {
-    std::uint32_t deficit = target[index] - kept[index];
-    while (deficit > 0) {
-      while (cursor < bucket_count && !result.assignment.owners[cursor].is_nil()) {
-        ++cursor;
+    surplus[index] = keep[index] > target[index] ? keep[index] - target[index] : 0u;
+    keep[index] -= surplus[index];
+    deficit[index] = target[index] - keep[index];
+  }
+
+  // One pass in ascending bucket order builds the lexicographically smallest of
+  // those assignments.  The receiver of a free bucket is the first member that
+  // still lacks one.  A member above its target gives a bucket up as soon as the
+  // receiver precedes it, and otherwise as late as possible.  The free buckets
+  // are exactly as many as the missing ones, so a receiver is always there.
+  std::uint32_t receiver = 0;
+  for (std::uint32_t bucket = 0; bucket < bucket_count; ++bucket) {
+    while (receiver < member_count && deficit[receiver] == 0) {
+      ++receiver;
+    }
+    const std::uint32_t index = owner_index[bucket];
+    if (index < member_count) {
+      if (keep[index] > 0 && (surplus[index] == 0 || receiver > index)) {
+        result.assignment.owners[bucket] = previous.owners[bucket];
+        --keep[index];
+        continue;
       }
-      result.assignment.owners[cursor] = canonical_members[index];
-      --deficit;
-      ++cursor;
+      release_reason[bucket] = MoveReason::OWNER_OVER_QUOTA;
+      --surplus[index];
+    }
+    if (receiver < member_count) {
+      result.assignment.owners[bucket] = canonical_members[receiver];
+      --deficit[receiver];
     }
   }
 

@@ -2,9 +2,12 @@
 #include <cstdio>
 #include <exception>
 #include <filesystem>
+#include <limits>
+#include <optional>
 #include <string>
 #include <vector>
 
+#include "arguments.hpp"
 #include "ecmp/ecmp.hpp"
 #include "ecmp/server.hpp"
 #include "ecmp/version.hpp"
@@ -33,6 +36,17 @@ int main(int argc, char** argv) {
     usage();
     return arguments.empty() ? 2 : 0;
   }
+  using Kind = ecmp::app::OptionRule::Kind;
+  const std::string problem = ecmp::app::argument_problem(
+      arguments, {{"--store", Kind::TEXT},
+                  {"--authority-view", Kind::TEXT},
+                  {"--port", Kind::NUMBER, 65535},
+                  {"--max-requests", Kind::NUMBER, std::numeric_limits<std::uint64_t>::max()},
+                  {"--no-autosave", Kind::FLAG}});
+  if (!problem.empty()) {
+    std::printf("ECMP_COORDINATOR_ERROR detail=%s\n", problem.c_str());
+    return 2;
+  }
   try {
     const std::optional<std::string> store_option = ecmp::app::find_option(arguments, "--store");
     if (!store_option.has_value()) {
@@ -56,8 +70,16 @@ int main(int argc, char** argv) {
     ecmp::EcmpGovernor governor(limits, ecmp::CoordinatorEpoch::from_value(1), &view, &view);
 
     std::uint32_t recovered = 0;
-    std::error_code exists_error;
-    if (std::filesystem::exists(store_path, exists_error)) {
+    std::error_code status_error;
+    const std::filesystem::file_status status =
+        std::filesystem::status(store_path, status_error);
+    if (status.type() == std::filesystem::file_type::none) {
+      // Not known to be missing: starting empty would overwrite it.
+      std::printf("ECMP_COORDINATOR_ERROR detail=store_unreadable:%s\n",
+                  status_error.message().c_str());
+      return 1;
+    }
+    if (std::filesystem::exists(status)) {
       const ecmp::LoadReport report = governor.load(store_path);
       if (!report.ok) {
         std::printf("ECMP_COORDINATOR_ERROR detail=load_failed:%s\n", report.detail.c_str());
@@ -75,14 +97,6 @@ int main(int argc, char** argv) {
       }
       recovered = report.groups_loaded;
     }
-    // The epoch advance is persisted before the coordinator serves a single
-    // request, so a second restart always observes a strictly larger epoch.
-    const ecmp::SaveReport saved = governor.save(store_path);
-    if (!saved.ok) {
-      std::printf("ECMP_COORDINATOR_ERROR detail=store_write_failed:%s\n", saved.detail.c_str());
-      return 1;
-    }
-
     ecmp::CoordinatorServerOptions options;
     options.port = static_cast<std::uint16_t>(ecmp::app::option_u64(arguments, "--port", 0));
     options.store_path = store_path;
@@ -96,6 +110,14 @@ int main(int argc, char** argv) {
       std::printf("ECMP_COORDINATOR_ERROR detail=bind_failed:%s\n", error.c_str());
       return 1;
     }
+    // The epoch advance is persisted before the coordinator serves a single
+    // request, so a second restart always observes a strictly larger epoch, and only
+    // once the port is bound: a start that fails leaves the store as it was.
+    const ecmp::SaveReport saved = governor.save(store_path);
+    if (!saved.ok) {
+      std::printf("ECMP_COORDINATOR_ERROR detail=store_write_failed:%s\n", saved.detail.c_str());
+      return 1;
+    }
     std::printf(
         "ECMP_COORDINATOR_READY product=%s version=%s wire=%u persistence=%u port=%u epoch=%llu "
         "recovered_groups=%u authority_paths=%llu\n",
@@ -106,12 +128,18 @@ int main(int argc, char** argv) {
     std::fflush(stdout);
 
     server.serve();
+    server.stop();
 
     const ecmp::GovernorStatistics statistics = governor.statistics();
     std::printf("ECMP_COORDINATOR_STOPPED requests=%llu groups=%llu\n",
                 static_cast<unsigned long long>(server.handled_requests()),
                 static_cast<unsigned long long>(statistics.groups));
     std::fflush(stdout);
+    // Only --max-requests ends the service on purpose.
+    if (options.max_requests == 0 || server.handled_requests() < options.max_requests) {
+      std::printf("ECMP_COORDINATOR_ERROR detail=accept_failed\n");
+      return 1;
+    }
     return 0;
   } catch (const std::exception& exception) {
     std::printf("ECMP_COORDINATOR_ERROR detail=exception:%s\n", exception.what());

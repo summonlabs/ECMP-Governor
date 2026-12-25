@@ -56,13 +56,14 @@ bool AuthorityScope::covers(const GroupKey& key, const ECMPGroupId& group_id) co
       return false;
     case ScopeKind::GROUP:
       return !group.is_nil() && group == group_id;
+    // A missing dimension grants nothing: a scope is never wildcard.
     case ScopeKind::DESTINATION:
       return !destination.is_nil() && key.destination == destination &&
-             (routing_namespace.is_nil() || key.routing_namespace == routing_namespace) &&
-             (fabric.is_nil() || key.fabric == fabric);
+             !routing_namespace.is_nil() && key.routing_namespace == routing_namespace &&
+             !fabric.is_nil() && key.fabric == fabric;
     case ScopeKind::ROUTING_NAMESPACE:
       return !routing_namespace.is_nil() && key.routing_namespace == routing_namespace &&
-             (fabric.is_nil() || key.fabric == fabric);
+             !fabric.is_nil() && key.fabric == fabric;
     case ScopeKind::FABRIC:
       return !fabric.is_nil() && key.fabric == fabric;
   }

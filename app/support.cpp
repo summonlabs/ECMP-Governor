@@ -1,5 +1,8 @@
 #include "support.hpp"
 
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -28,6 +31,12 @@ bool parse_u64(const std::string& text, std::uint64_t& out) {
   return true;
 }
 
+// A line states exactly the fields of its keyword.
+bool nothing_left(std::istringstream& stream) {
+  std::string extra;
+  return !(stream >> extra);
+}
+
 }  // namespace
 
 bool SyntheticUpstreamView::load(const std::filesystem::path& path, std::string& error) {
@@ -39,6 +48,8 @@ bool SyntheticUpstreamView::load(const std::filesystem::path& path, std::string&
   std::lock_guard<std::mutex> lock(mutex_);
   std::string line;
   std::uint64_t line_number = 0;
+  // Sets with members whose generation no line has stated yet.
+  std::set<MultipathSetId> without_generation;
   while (std::getline(in, line)) {
     ++line_number;
     if (!line.empty() && line.back() == '\r') {
@@ -64,7 +75,7 @@ bool SyntheticUpstreamView::load(const std::filesystem::path& path, std::string&
       const auto authority_path = PathId::parse(path_text);
       std::uint64_t generation = 0;
       if (!authority_path.has_value() || !parse_u64(generation_text, generation) ||
-          (authorized_text != "0" && authorized_text != "1")) {
+          (authorized_text != "0" && authorized_text != "1") || !nothing_left(stream)) {
         error = "malformed authority line " + std::to_string(line_number);
         return false;
       }
@@ -83,11 +94,13 @@ bool SyntheticUpstreamView::load(const std::filesystem::path& path, std::string&
       }
       const auto set = MultipathSetId::parse(set_text);
       std::uint64_t generation = 0;
-      if (!set.has_value() || !parse_u64(generation_text, generation)) {
+      if (!set.has_value() || !parse_u64(generation_text, generation) ||
+          !nothing_left(stream)) {
         error = "malformed multipath line " + std::to_string(line_number);
         return false;
       }
       sets_[*set].generation = MultipathSetGeneration::from_value(generation);
+      without_generation.erase(*set);
       continue;
     }
     if (keyword == "member") {
@@ -99,14 +112,25 @@ bool SyntheticUpstreamView::load(const std::filesystem::path& path, std::string&
       }
       const auto set = MultipathSetId::parse(set_text);
       const auto member_path = PathId::parse(member_path_text);
-      if (!set.has_value() || !member_path.has_value()) {
+      if (!set.has_value() || !member_path.has_value() || !nothing_left(stream)) {
         error = "malformed member line " + std::to_string(line_number);
         return false;
+      }
+      if (sets_.find(*set) == sets_.end()) {
+        without_generation.insert(*set);
       }
       sets_[*set].members.insert(*member_path);
       continue;
     }
     error = "unknown authority view keyword on line " + std::to_string(line_number);
+    return false;
+  }
+  if (in.bad()) {
+    error = "cannot read authority view file";
+    return false;
+  }
+  if (!without_generation.empty()) {
+    error = "no generation for multipath set " + without_generation.begin()->to_text();
     return false;
   }
   return true;
@@ -144,6 +168,10 @@ bool SyntheticUpstreamView::contains(const MultipathSetId& set, MultipathSetGene
 
 void SyntheticUpstreamView::on_path_authority_change(const PathAuthorityChangeNotice& notice) {
   std::lock_guard<std::mutex> lock(mutex_);
+  const auto known = paths_.find(notice.path);
+  if (known != paths_.end() && notice.generation <= known->second.generation) {
+    return;
+  }
   PathAuthorityObservation observation;
   observation.generation = notice.generation;
   observation.authorized = true;
@@ -152,6 +180,10 @@ void SyntheticUpstreamView::on_path_authority_change(const PathAuthorityChangeNo
 
 void SyntheticUpstreamView::on_multipath_set_change(const MultipathSetChangeNotice& notice) {
   std::lock_guard<std::mutex> lock(mutex_);
+  const auto known = sets_.find(notice.set);
+  if (known != sets_.end() && notice.generation <= known->second.generation) {
+    return;
+  }
   sets_[notice.set].generation = notice.generation;
 }
 
@@ -197,14 +229,17 @@ std::optional<std::string> find_option(const std::vector<std::string>& arguments
 }
 
 std::uint64_t option_u64(const std::vector<std::string>& arguments, const std::string& name,
-                         std::uint64_t fallback) {
+                         std::uint64_t fallback, std::uint64_t minimum, std::uint64_t maximum) {
   const std::optional<std::string> text = find_option(arguments, name);
   if (!text.has_value()) {
     return fallback;
   }
   std::uint64_t value = 0;
-  if (!parse_u64(*text, value)) {
-    return fallback;
+  if (!parse_u64(*text, value) || value < minimum || value > maximum) {
+    std::printf("ECMP_ARGUMENT_ERROR detail=malformed_value option=%s value=%s\n", name.c_str(),
+                text->c_str());
+    std::fflush(stdout);
+    std::exit(2);
   }
   return value;
 }
@@ -216,6 +251,30 @@ bool has_flag(const std::vector<std::string>& arguments, const std::string& name
     }
   }
   return false;
+}
+
+std::string check_arguments(const std::vector<std::string>& arguments, std::size_t first,
+                            const std::vector<std::string>& options,
+                            const std::vector<std::string>& flags) {
+  std::set<std::string> seen;
+  for (std::size_t index = first; index < arguments.size(); ++index) {
+    const std::string& name = arguments[index];
+    const bool takes_value = std::find(options.begin(), options.end(), name) != options.end();
+    if (!takes_value && std::find(flags.begin(), flags.end(), name) == flags.end()) {
+      return "unknown_argument:" + name;
+    }
+    if (!seen.insert(name).second) {
+      return "repeated_option:" + name;
+    }
+    if (takes_value) {
+      ++index;
+      if (index >= arguments.size() || arguments[index].empty() ||
+          arguments[index].rfind("--", 0) == 0) {
+        return "missing_value:" + name;
+      }
+    }
+  }
+  return {};
 }
 
 }  // namespace ecmp::app

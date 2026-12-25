@@ -16,6 +16,14 @@ struct MemberUnion {
   const MemberRecord* after = nullptr;
 };
 
+[[nodiscard]] bool same_record(const MemberRecord& left, const MemberRecord& right) noexcept {
+  return left.path == right.path && left.path_authority == right.path_authority &&
+         left.member_generation == right.member_generation && left.cost == right.cost &&
+         left.provenance == right.provenance &&
+         left.administratively_enabled == right.administratively_enabled &&
+         left.declared == right.declared && left.state == right.state;
+}
+
 }  // namespace
 
 const MemberRecord* GroupSnapshot::find_member(const ECMPMemberId& member) const noexcept {
@@ -119,10 +127,8 @@ GroupDiff diff_snapshots(const GroupSnapshot& before, const GroupSnapshot& after
   for (const MemberUnion& entry : ordered) {
     const bool was_declared = entry.before != nullptr && entry.before->declared;
     const bool is_declared = entry.after != nullptr && entry.after->declared;
-    const bool changed_state = (entry.before == nullptr) != (entry.after == nullptr) ||
-                               (entry.before != nullptr && entry.after != nullptr &&
-                                entry.before->state != entry.after->state);
-    if (!changed_state && was_declared == is_declared) {
+    if (entry.before != nullptr && entry.after != nullptr &&
+        same_record(*entry.before, *entry.after)) {
       continue;
     }
     MemberChange change;

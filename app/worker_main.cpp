@@ -1,10 +1,12 @@
 #include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <limits>
 #include <optional>
 #include <string>
 #include <vector>
 
+#include "arguments.hpp"
 #include "ecmp/client.hpp"
 #include "ecmp/ecmp.hpp"
 #include "ecmp/version.hpp"
@@ -85,6 +87,20 @@ void print_result(const std::string& scenario, std::uint32_t step, const ecmp::M
   std::fflush(stdout);
 }
 
+bool is_known_scenario(const std::string& scenario) {
+  for (const char* const known :
+       {"register", "create", "hold", "add", "remove", "disable", "enable", "revalidate", "snapshot",
+        "stale-register", "notify-path", "replay"}) {
+    if (scenario == known) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// A refused registration or mutation is a failure of the scenario.
+int exit_code_for(ecmp::Outcome outcome) { return ecmp::is_acceptance(outcome) ? 0 : 3; }
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -96,8 +112,43 @@ int main(int argc, char** argv) {
     usage();
     return arguments.empty() ? 2 : 0;
   }
+  using Kind = ecmp::app::OptionRule::Kind;
+  constexpr std::uint64_t kAny = std::numeric_limits<std::uint64_t>::max();
+  constexpr std::uint64_t kCount = std::numeric_limits<std::uint32_t>::max();
+  std::string problem = ecmp::app::argument_problem(
+      arguments,
+      {{"--port", Kind::NUMBER, 65535, 1},
+       {"--scenario", Kind::TEXT},
+       {"--publisher", Kind::TEXT},
+       {"--boot", Kind::TEXT},
+       {"--publisher-seed", Kind::NUMBER, kAny},
+       {"--boot-seed", Kind::NUMBER, kAny},
+       {"--group-seed", Kind::NUMBER, kAny},
+       {"--paths", Kind::NUMBER, kCount},
+       {"--buckets", Kind::NUMBER, ecmp::kAbsoluteMaxBuckets, 1},
+       {"--min-active", Kind::NUMBER, kCount},
+       {"--path-seed-base", Kind::NUMBER, kAny},
+       {"--member-seed-base", Kind::NUMBER, kAny},
+       {"--generation", Kind::NUMBER, kAny},
+       {"--member-index", Kind::NUMBER, kAny},
+       {"--multipath-set-seed", Kind::NUMBER, kAny},
+       {"--capabilities", Kind::NUMBER, kCount},
+       {"--units", Kind::NUMBER,
+        static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())},
+       {"--group-scope", Kind::FLAG},
+       {"--hold", Kind::FLAG}});
+  if (problem.empty() && !find_option(arguments, "--port").has_value()) {
+    problem = "missing_option:--port";
+  }
   WorkerOptions options;
   options.scenario = find_option(arguments, "--scenario").value_or("register");
+  if (problem.empty() && !is_known_scenario(options.scenario)) {
+    problem = "unknown_scenario:" + options.scenario;
+  }
+  if (!problem.empty()) {
+    std::printf("ECMP_WORKER_ERROR detail=%s\n", problem.c_str());
+    return 2;
+  }
   options.port = static_cast<std::uint16_t>(option_u64(arguments, "--port", 0));
   options.publisher_seed = option_u64(arguments, "--publisher-seed", 1);
   options.boot_seed = option_u64(arguments, "--boot-seed", 1);
@@ -167,9 +218,12 @@ int main(int argc, char** argv) {
     std::printf("\n");
     std::fflush(stdout);
     if (options.scenario == "stale-register" || options.scenario == "register") {
-      std::printf("ECMP_WORKER_EXIT code=0\n");
+      // stale-register exists to show the refusal.
+      const int code =
+          options.scenario == "register" ? exit_code_for(registration_result.outcome) : 0;
+      std::printf("ECMP_WORKER_EXIT code=%d\n", code);
       std::fflush(stdout);
-      return 0;
+      return code;
     }
     if (!ecmp::is_acceptance(registration_result.outcome)) {
       std::printf("ECMP_WORKER_EXIT code=3\n");
@@ -183,6 +237,8 @@ int main(int argc, char** argv) {
     authority.worker_boot = *boot;
     authority.scope = scope;
 
+    // Set by the mutation the scenario is about, not by the group it prepares.
+    int exit_code = 0;
     const auto generation = ecmp::PathAuthorityGeneration::from_value(options.generation);
     const ecmp::MultipathSetId multipath_set =
         options.multipath_set_seed == 0 ? ecmp::MultipathSetId{}
@@ -208,15 +264,20 @@ int main(int argc, char** argv) {
                                                 generation, options.path_seed_base,
                                                 options.member_seed_base, options.units);
       request.provenance = ids.provenance;
+      if (options.scenario == "replay") {
+        // The same attempt three times; the name belongs to this incarnation alone.
+        client->set_attempt(ecmp::MutationAttemptId::from_bytes(boot->bytes()));
+      }
       ecmp::MutationResult result;
       if (!client->create_group(request, result, error)) {
         std::printf("ECMP_WORKER_ERROR detail=create_failed:%s\n", error.c_str());
         return 3;
       }
       print_result(options.scenario, 1, result);
+      if (options.scenario == "create" || options.scenario == "replay") {
+        exit_code = exit_code_for(result.outcome);
+      }
       if (options.scenario == "replay") {
-        const ecmp::MutationAttemptId attempt = ecmp::synthetic_attempt_id(7777);
-        client->set_attempt(attempt);
         ecmp::MutationResult first;
         if (!client->create_group(request, first, error)) {
           std::printf("ECMP_WORKER_ERROR detail=replay_failed:%s\n", error.c_str());
@@ -261,6 +322,7 @@ int main(int argc, char** argv) {
         return 3;
       }
       print_result(options.scenario, 1, result);
+      exit_code = exit_code_for(result.outcome);
     } else if (options.scenario == "remove" || options.scenario == "disable" ||
                options.scenario == "enable") {
       const ecmp::ECMPMemberId member =
@@ -286,6 +348,7 @@ int main(int argc, char** argv) {
         return 3;
       }
       print_result(options.scenario, 1, result);
+      exit_code = exit_code_for(result.outcome);
     } else if (options.scenario == "revalidate") {
       ecmp::RevalidateGroupRequest request;
       request.authority = authority;
@@ -302,6 +365,7 @@ int main(int argc, char** argv) {
         return 3;
       }
       print_result(options.scenario, 1, result);
+      exit_code = exit_code_for(result.outcome);
     } else if (options.scenario == "notify-path") {
       ecmp::PathAuthorityChangeNotice notice;
       notice.path = ecmp::synthetic_path_id(options.path_seed_base + options.member_index);
@@ -312,6 +376,7 @@ int main(int argc, char** argv) {
         return 3;
       }
       print_result(options.scenario, 1, result);
+      exit_code = exit_code_for(result.outcome);
     }
 
     if (options.hold) {
@@ -326,9 +391,9 @@ int main(int argc, char** argv) {
     }
 
     client->close();
-    std::printf("ECMP_WORKER_EXIT code=0\n");
+    std::printf("ECMP_WORKER_EXIT code=%d\n", exit_code);
     std::fflush(stdout);
-    return 0;
+    return exit_code;
   } catch (const std::exception& exception) {
     std::printf("ECMP_WORKER_ERROR detail=exception:%s\n", exception.what());
     std::fflush(stdout);

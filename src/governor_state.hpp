@@ -98,6 +98,12 @@ struct PublisherEntry {
   CoordinatorEpoch epoch;
 };
 
+// One cost policy generation as reported under the scope of its reporter.
+struct CostPolicyReport {
+  AuthorityScope scope;
+  CostPolicyGeneration generation;
+};
+
 class GovernorState {
  public:
   GovernorState(GovernorLimits limits, CoordinatorEpoch epoch,
@@ -118,9 +124,10 @@ class GovernorState {
   std::set<WorkerBootId> fenced_boots;
   std::map<MutationAttemptId, AttemptEntry> attempts;
   std::deque<MutationAttemptId> attempt_order;
-  // Cost policy generation currently reported by the cost authority, per cost
-  // class.  Live upstream knowledge, never persisted.
-  std::map<CostClassId, CostPolicyGeneration> current_cost_policy;
+  // Cost policy generations currently reported by the cost authority, per cost
+  // class and reporting scope, latest report last.  Live upstream knowledge,
+  // never persisted.
+  std::map<CostClassId, std::vector<CostPolicyReport>> current_cost_policy;
 
   std::uint64_t total_members = 0;
   std::uint64_t committed_rebalances = 0;
@@ -153,9 +160,13 @@ struct RefreshContext {
   // True for publisher mutations: the group's authority binding follows the
   // caller and the authority generation advances when that binding changes.
   bool bind_authority = true;
+  // The members the bucket map is computed for; the active members when absent.
+  std::optional<std::vector<ECMPMemberId>> assignment_members;
   // False during recovery: the durable bucket map survives as desired state and
   // is not recomputed from the (not yet revalidated) member flags.
   bool recompute_assignment = true;
+  // The plan this change commits; a plan that is only pending caused nothing yet.
+  std::optional<RebalancePlanId> plan;
 };
 
 [[nodiscard]] std::optional<Outcome> refresh_group(GovernorState& state, GroupState& group,

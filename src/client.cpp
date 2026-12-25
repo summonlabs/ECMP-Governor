@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <random>
 #include <string>
 #include <utility>
 #include <vector>
@@ -12,16 +13,47 @@
 namespace ecmp {
 namespace {
 
+// The counter starts anew with every connection: `connection_nonce` keeps two
+// connections of one incarnation from naming different mutations alike.
 MutationAttemptId derive_attempt(const PublisherId& publisher, const WorkerBootId& worker_boot,
-                                 std::uint64_t counter) {
+                                 std::uint64_t connection_nonce, std::uint64_t counter) {
   Encoder encoder;
   encoder.raw(publisher.bytes());
   encoder.raw(worker_boot.bytes());
+  encoder.u64(connection_nonce);
   encoder.u64(counter);
   const Digest digest = domain_digest("ecmp.client.attempt.v1", encoder.bytes());
   std::array<std::uint8_t, 16> raw{};
   std::copy(digest.bytes().begin(), digest.bytes().begin() + 16, raw.begin());
   return MutationAttemptId::from_bytes(raw);
+}
+
+std::uint64_t fresh_nonce() {
+  std::random_device source;
+  return (static_cast<std::uint64_t>(source()) << 32) | static_cast<std::uint64_t>(source());
+}
+
+// Decodes into a fresh value, so that nothing of an earlier answer survives in the
+// caller's object.
+template <class Body, class Decode>
+bool take_answer(const Envelope& response, const GovernorLimits& limits, Decode decode, Body& out,
+                 std::string& error) {
+  Body body;
+  if (!decode(response.payload, limits, body)) {
+    error = "malformed " + std::string(to_string(response.message));
+    return false;
+  }
+  out = std::move(body);
+  return true;
+}
+
+bool take_result(const Envelope& response, const GovernorLimits& limits, MutationResult& out,
+                 std::string& error) {
+  return take_answer(
+      response, limits,
+      [](const std::vector<std::uint8_t>& payload, const GovernorLimits& bounds,
+         MutationResult& body) { return decode_mutation_result(payload, bounds, body); },
+      out, error);
 }
 
 }  // namespace
@@ -34,6 +66,7 @@ struct EcmpClient::Impl {
   MutationAttemptId pinned_attempt;
   GovernorLimits limits;
   std::uint32_t deadline_ms = 5000;
+  std::uint64_t nonce = fresh_nonce();
   std::uint64_t counter = 0;
   bool connected = false;
 
@@ -42,7 +75,13 @@ struct EcmpClient::Impl {
       return pinned_attempt;
     }
     ++counter;
-    return derive_attempt(publisher, worker_boot, counter);
+    return derive_attempt(publisher, worker_boot, nonce, counter);
+  }
+
+  bool give_up() {
+    connected = false;
+    connection.close();
+    return false;
   }
 };
 
@@ -61,13 +100,17 @@ EcmpClient& EcmpClient::operator=(EcmpClient&& other) noexcept {
 
 std::optional<EcmpClient> EcmpClient::connect(const std::string& host, std::uint16_t port,
                                               std::uint32_t deadline_ms, std::string& error) {
-  (void)host;
+  if (host != "127.0.0.1" && host != "localhost") {
+    error = "only the loopback interface is supported";
+    return std::nullopt;
+  }
   std::optional<TcpConnection> connection = connect_loopback(port, error);
   if (!connection.has_value()) {
     return std::nullopt;
   }
   EcmpClient client;
   client.impl_->connection = std::move(*connection);
+  client.impl_->connection.set_send_budget(deadline_ms);
   client.impl_->deadline_ms = deadline_ms;
   client.impl_->connected = true;
   return client;
@@ -97,6 +140,14 @@ WorkerBootId EcmpClient::worker_boot() const noexcept { return impl_->worker_boo
 
 bool EcmpClient::round_trip(WireMessageId request_id, const std::vector<std::uint8_t>& payload,
                             WireMessageId expected, Envelope& response, std::string& error) {
+  if (!impl_->connected) {
+    error = "connection is closed";
+    return false;
+  }
+  if (payload.size() > impl_->limits.max_frame_bytes) {
+    error = "frame exceeds the configured bound";
+    return false;
+  }
   Envelope envelope;
   envelope.message = request_id;
   envelope.epoch = impl_->epoch;
@@ -105,14 +156,14 @@ bool EcmpClient::round_trip(WireMessageId request_id, const std::vector<std::uin
   envelope.attempt = impl_->next_attempt();
   envelope.payload = payload;
   if (!write_frame(impl_->connection, envelope, impl_->limits, error)) {
-    return false;
+    return impl_->give_up();
   }
   Envelope incoming;
   const WireDefect defect =
       read_frame(impl_->connection, impl_->limits, impl_->deadline_ms, incoming, error);
   if (defect != WireDefect::NONE) {
     error = std::string(to_string(defect));
-    return false;
+    return impl_->give_up();
   }
   if (incoming.message == WireMessageId::ERROR) {
     ErrorBody body;
@@ -125,7 +176,7 @@ bool EcmpClient::round_trip(WireMessageId request_id, const std::vector<std::uin
   }
   if (incoming.message != expected) {
     error = "unexpected response " + std::string(to_string(incoming.message));
-    return false;
+    return impl_->give_up();
   }
   response = std::move(incoming);
   return true;
@@ -137,8 +188,7 @@ bool EcmpClient::hello(HelloResponseBody& out, std::string& error) {
                   error)) {
     return false;
   }
-  if (!decode_hello_response(response.payload, impl_->limits, out)) {
-    error = "malformed hello response";
+  if (!take_answer(response, impl_->limits, decode_hello_response, out, error)) {
     return false;
   }
   impl_->epoch = out.epoch;
@@ -152,11 +202,7 @@ bool EcmpClient::register_publisher(const PublisherRegistration& registration,
                   WireMessageId::REGISTER_PUBLISHER_RESPONSE, response, error)) {
     return false;
   }
-  if (!decode_register_publisher_response(response.payload, impl_->limits, out)) {
-    error = "malformed registration response";
-    return false;
-  }
-  return true;
+  return take_answer(response, impl_->limits, decode_register_publisher_response, out, error);
 }
 
 bool EcmpClient::create_group(const CreateGroupRequest& request, MutationResult& out,
@@ -166,7 +212,7 @@ bool EcmpClient::create_group(const CreateGroupRequest& request, MutationResult&
                   WireMessageId::CREATE_GROUP_RESPONSE, response, error)) {
     return false;
   }
-  return decode_mutation_result(response.payload, impl_->limits, out);
+  return take_result(response, impl_->limits, out, error);
 }
 
 bool EcmpClient::add_member(const AddMemberRequest& request, MutationResult& out,
@@ -176,7 +222,7 @@ bool EcmpClient::add_member(const AddMemberRequest& request, MutationResult& out
                   WireMessageId::ADD_MEMBER_RESPONSE, response, error)) {
     return false;
   }
-  return decode_mutation_result(response.payload, impl_->limits, out);
+  return take_result(response, impl_->limits, out, error);
 }
 
 bool EcmpClient::remove_member(const RemoveMemberRequest& request, MutationResult& out,
@@ -186,7 +232,7 @@ bool EcmpClient::remove_member(const RemoveMemberRequest& request, MutationResul
                   WireMessageId::REMOVE_MEMBER_RESPONSE, response, error)) {
     return false;
   }
-  return decode_mutation_result(response.payload, impl_->limits, out);
+  return take_result(response, impl_->limits, out, error);
 }
 
 bool EcmpClient::set_member_enabled(const SetMemberEnabledRequest& request, MutationResult& out,
@@ -199,7 +245,7 @@ bool EcmpClient::set_member_enabled(const SetMemberEnabledRequest& request, Muta
   if (!round_trip(id, encode_payload(request), expected, response, error)) {
     return false;
   }
-  return decode_mutation_result(response.payload, impl_->limits, out);
+  return take_result(response, impl_->limits, out, error);
 }
 
 bool EcmpClient::revalidate_group(const RevalidateGroupRequest& request, MutationResult& out,
@@ -209,7 +255,7 @@ bool EcmpClient::revalidate_group(const RevalidateGroupRequest& request, Mutatio
                   WireMessageId::REVALIDATE_GROUP_RESPONSE, response, error)) {
     return false;
   }
-  return decode_mutation_result(response.payload, impl_->limits, out);
+  return take_result(response, impl_->limits, out, error);
 }
 
 bool EcmpClient::plan_rebalance(const RebalancePlanRequest& request, MutationResult& out,
@@ -219,7 +265,7 @@ bool EcmpClient::plan_rebalance(const RebalancePlanRequest& request, MutationRes
                   WireMessageId::PLAN_REBALANCE_RESPONSE, response, error)) {
     return false;
   }
-  return decode_mutation_result(response.payload, impl_->limits, out);
+  return take_result(response, impl_->limits, out, error);
 }
 
 bool EcmpClient::commit_rebalance(const RebalanceCommitRequest& request, MutationResult& out,
@@ -230,8 +276,7 @@ bool EcmpClient::commit_rebalance(const RebalanceCommitRequest& request, Mutatio
     return false;
   }
   RebalanceResultBody body;
-  if (!decode_rebalance_result(response.payload, impl_->limits, body)) {
-    error = "malformed rebalance result";
+  if (!take_answer(response, impl_->limits, decode_rebalance_result, body, error)) {
     return false;
   }
   out = std::move(body.result);
@@ -245,7 +290,7 @@ bool EcmpClient::snapshot(const ECMPGroupId& group, SnapshotResponseBody& out,
                   WireMessageId::SNAPSHOT_RESPONSE, response, error)) {
     return false;
   }
-  return decode_snapshot_response(response.payload, impl_->limits, out);
+  return take_answer(response, impl_->limits, decode_snapshot_response, out, error);
 }
 
 bool EcmpClient::list_groups(ListGroupsResponseBody& out, std::string& error) {
@@ -254,7 +299,7 @@ bool EcmpClient::list_groups(ListGroupsResponseBody& out, std::string& error) {
                   response, error)) {
     return false;
   }
-  return decode_list_groups_response(response.payload, impl_->limits, out);
+  return take_answer(response, impl_->limits, decode_list_groups_response, out, error);
 }
 
 bool EcmpClient::explain(const ExplainRequest& request, ExplainResponseBody& out,
@@ -264,7 +309,7 @@ bool EcmpClient::explain(const ExplainRequest& request, ExplainResponseBody& out
                   WireMessageId::EXPLAIN_RESPONSE, response, error)) {
     return false;
   }
-  return decode_explain_response(response.payload, impl_->limits, out);
+  return take_answer(response, impl_->limits, decode_explain_response, out, error);
 }
 
 bool EcmpClient::notify_path_authority_change(const PathAuthorityChangeNotice& notice,
@@ -274,7 +319,7 @@ bool EcmpClient::notify_path_authority_change(const PathAuthorityChangeNotice& n
                   WireMessageId::PATH_AUTHORITY_CHANGE_RESPONSE, response, error)) {
     return false;
   }
-  return decode_mutation_result(response.payload, impl_->limits, out);
+  return take_result(response, impl_->limits, out, error);
 }
 
 bool EcmpClient::wait_for_fence(std::string& error) {
@@ -282,7 +327,7 @@ bool EcmpClient::wait_for_fence(std::string& error) {
     Envelope incoming;
     const WireDefect defect = read_frame(impl_->connection, impl_->limits, 0, incoming, error);
     if (defect != WireDefect::NONE) {
-      return false;
+      return impl_->give_up();
     }
     if (incoming.message == WireMessageId::FENCE_NOTICE) {
       return true;

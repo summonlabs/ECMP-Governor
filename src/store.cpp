@@ -2,6 +2,7 @@
 #include <atomic>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <set>
 #include <string>
@@ -14,6 +15,17 @@
 #include "ecmp/persistence.hpp"
 #include "ecmp/protocol.hpp"
 #include "governor_state.hpp"
+
+#if defined(_WIN32)
+// After the ecmp headers: <windows.h> defines ERROR, which is also a WireMessageId.
+#if !defined(WIN32_LEAN_AND_MEAN)
+#define WIN32_LEAN_AND_MEAN
+#endif
+#if !defined(NOMINMAX)
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace ecmp {
 namespace {
@@ -30,6 +42,152 @@ std::atomic<std::uint32_t> g_temp_counter{0};
   error = message;
   return defect;
 }
+
+#if defined(_WIN32)
+// Virus scanners, indexers and readers hold a file open for a moment.  Waiting
+// for them is bounded: a file that stays locked is still reported.
+class BusyWait {
+ public:
+  explicit BusyWait(const std::filesystem::path& path) : path_(path) {}
+
+  [[nodiscard]] bool again(DWORD code) const {
+    std::error_code ec;
+    if ((code != ERROR_SHARING_VIOLATION && code != ERROR_LOCK_VIOLATION &&
+         code != ERROR_ACCESS_DENIED) ||
+        GetTickCount64() >= deadline_ || std::filesystem::is_directory(path_, ec)) {
+      return false;
+    }
+    Sleep(10);
+    return true;
+  }
+
+ private:
+  const std::filesystem::path& path_;
+  ULONGLONG deadline_ = GetTickCount64() + 5000;
+};
+
+// Writes the image and flushes it to the device before the file is closed.
+[[nodiscard]] bool write_image(const std::filesystem::path& path,
+                               std::span<const std::uint8_t> image) {
+  const HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                  FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) {
+    return false;
+  }
+  bool ok = true;
+  for (std::size_t position = 0; ok && position < image.size();) {
+    const DWORD chunk = static_cast<DWORD>(
+        std::min<std::size_t>(image.size() - position, std::size_t{1} << 30));
+    DWORD written = 0;
+    ok = WriteFile(file, image.data() + position, chunk, &written, nullptr) != 0 && written != 0;
+    position += written;
+  }
+  ok = ok && FlushFileBuffers(file) != 0;
+  return CloseHandle(file) != 0 && ok;
+}
+
+[[nodiscard]] bool replace_file(const std::filesystem::path& temp,
+                                const std::filesystem::path& path) {
+  const BusyWait wait(path);
+  while (MoveFileExW(temp.c_str(), path.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
+    if (!wait.again(GetLastError())) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Reads at most `max_bytes`: an oversized file is refused by the decoder without
+// being held in memory as a whole.
+[[nodiscard]] StoreDefect read_image(const std::filesystem::path& path, std::uint64_t max_bytes,
+                                     std::vector<std::uint8_t>& bytes, std::string& error) {
+  const BusyWait wait(path);
+  HANDLE file = INVALID_HANDLE_VALUE;
+  for (;;) {
+    file = CreateFileW(path.c_str(), GENERIC_READ,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file != INVALID_HANDLE_VALUE) {
+      break;
+    }
+    const DWORD code = GetLastError();
+    if (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND) {
+      return fail(error, StoreDefect::IO_ERROR, "store file does not exist");
+    }
+    if (!wait.again(code)) {
+      return fail(error, StoreDefect::IO_ERROR, "cannot open store file");
+    }
+  }
+  LARGE_INTEGER size{};
+  if (GetFileSizeEx(file, &size) == 0) {
+    CloseHandle(file);
+    return fail(error, StoreDefect::IO_ERROR, "cannot size store file");
+  }
+  bytes.assign(static_cast<std::size_t>(
+                   std::min(static_cast<std::uint64_t>(size.QuadPart), max_bytes)),
+               0);
+  for (std::size_t position = 0; position < bytes.size();) {
+    const DWORD chunk = static_cast<DWORD>(
+        std::min<std::size_t>(bytes.size() - position, std::size_t{1} << 30));
+    DWORD received = 0;
+    if (ReadFile(file, bytes.data() + position, chunk, &received, nullptr) == 0) {
+      if (wait.again(GetLastError())) {
+        continue;
+      }
+      received = 0;
+    }
+    if (received == 0) {
+      CloseHandle(file);
+      return fail(error, StoreDefect::IO_ERROR, "cannot read store file");
+    }
+    position += received;
+  }
+  CloseHandle(file);
+  return StoreDefect::NONE;
+}
+#else
+[[nodiscard]] bool write_image(const std::filesystem::path& path,
+                               std::span<const std::uint8_t> image) {
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  out.write(reinterpret_cast<const char*>(image.data()),
+            static_cast<std::streamsize>(image.size()));
+  out.close();
+  return !out.fail();
+}
+
+[[nodiscard]] bool replace_file(const std::filesystem::path& temp,
+                                const std::filesystem::path& path) {
+  std::error_code ec;
+  std::filesystem::rename(temp, path, ec);
+  return !ec;
+}
+
+[[nodiscard]] StoreDefect read_image(const std::filesystem::path& path, std::uint64_t max_bytes,
+                                     std::vector<std::uint8_t>& bytes, std::string& error) {
+  std::error_code ec;
+  if (!std::filesystem::exists(path, ec) && !ec) {
+    return fail(error, StoreDefect::IO_ERROR, "store file does not exist");
+  }
+  std::ifstream in(path, std::ios::binary);
+  if (!in) {
+    return fail(error, StoreDefect::IO_ERROR, "cannot open store file");
+  }
+  in.seekg(0, std::ios::end);
+  const std::streamoff size = in.tellg();
+  if (size < 0) {
+    return fail(error, StoreDefect::IO_ERROR, "cannot size store file");
+  }
+  in.seekg(0, std::ios::beg);
+  bytes.assign(
+      static_cast<std::size_t>(std::min(static_cast<std::uint64_t>(size), max_bytes)), 0);
+  in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+  if (!in) {
+    return fail(error, StoreDefect::IO_ERROR, "cannot read store file");
+  }
+  return StoreDefect::NONE;
+}
+#endif
 
 void encode_cost_semantics(Encoder& encoder, const CostSemantics& semantics) {
   encoder.raw(semantics.cost_class.bytes());
@@ -77,7 +235,7 @@ void encode_assignment_pairs(Encoder& encoder, const BucketAssignment& assignmen
 }
 
 bool decode_assignment_pairs(Decoder& decoder, const GovernorLimits& limits,
-                             const std::set<ECMPMemberId>& declared,
+                             BucketCount expected, const std::set<ECMPMemberId>& declared,
                              BucketAssignment& out) {
   std::uint32_t count = 0;
   std::uint32_t entries = 0;
@@ -85,7 +243,8 @@ bool decode_assignment_pairs(Decoder& decoder, const GovernorLimits& limits,
     return false;
   }
   const auto bucket_count = BucketCount::make(count);
-  if (!bucket_count.has_value() || count > limits.max_buckets || entries != count) {
+  if (!bucket_count.has_value() || count > limits.max_buckets || entries != count ||
+      count != expected.value()) {
     return false;
   }
   out.count = *bucket_count;
@@ -321,6 +480,11 @@ GroupDecodeResult decode_group(Decoder& decoder, const GovernorLimits& limits,
     return {StoreDefect::TRUNCATED, "generations"};
   }
   out.authority_generation = AuthorityGeneration::from_value(value);
+  // Creation already advances every generation to 1.
+  if (out.membership_generation.is_zero() || out.assignment_generation.is_zero() ||
+      out.authority_generation.is_zero()) {
+    return {StoreDefect::STRUCTURE, "impossible generation"};
+  }
   if (!decode_cost_semantics(decoder, out.cost_semantics) ||
       !out.cost_semantics.is_well_formed()) {
     return {StoreDefect::STRUCTURE, "cost semantics"};
@@ -419,7 +583,8 @@ GroupDecodeResult decode_group(Decoder& decoder, const GovernorLimits& limits,
     return {StoreDefect::STRUCTURE, "declared member count"};
   }
 
-  const auto assignment = decode_assignment_pairs(decoder, limits, member_ids, out.assignment);
+  const auto assignment =
+      decode_assignment_pairs(decoder, limits, out.bucket_count, member_ids, out.assignment);
   if (!assignment) {
     return {StoreDefect::STRUCTURE, "bucket assignment"};
   }
@@ -458,11 +623,14 @@ GroupDecodeResult decode_group(Decoder& decoder, const GovernorLimits& limits,
     if (!decoder.u32(target_count) || target_count > limits.max_members_per_group) {
       return {StoreDefect::STRUCTURE, "plan target members"};
     }
+    // The planned owners are the target members, which the group need not hold yet.
+    std::set<ECMPMemberId> target_ids;
     for (std::uint32_t index = 0; index < target_count; ++index) {
       MemberSpec spec;
       if (!decode_spec(decoder, limits, spec)) {
         return {StoreDefect::TRUNCATED, "plan target member"};
       }
+      target_ids.insert(spec.member);
       plan.target_members.push_back(std::move(spec));
     }
     std::uint32_t move_count = 0;
@@ -476,7 +644,8 @@ GroupDecodeResult decode_group(Decoder& decoder, const GovernorLimits& limits,
       }
       plan.moves.push_back(move);
     }
-    if (!decode_assignment_pairs(decoder, limits, member_ids, plan.assignment)) {
+    if (!decode_assignment_pairs(decoder, limits, out.bucket_count, target_ids,
+                                 plan.assignment)) {
       return {StoreDefect::STRUCTURE, "plan assignment"};
     }
     if (!decoder.raw(digest)) {
@@ -495,8 +664,8 @@ GroupDecodeResult decode_group(Decoder& decoder, const GovernorLimits& limits,
   }
 
   std::uint32_t history_count = 0;
-  if (!decoder.u32(history_count) || history_count > limits.max_history) {
-    return {StoreDefect::STRUCTURE, "history"};
+  if (!decoder.u32(history_count)) {
+    return {StoreDefect::TRUNCATED, "history"};
   }
   for (std::uint32_t index = 0; index < history_count; ++index) {
     HistoryEntry entry;
@@ -504,6 +673,10 @@ GroupDecodeResult decode_group(Decoder& decoder, const GovernorLimits& limits,
       return {StoreDefect::TRUNCATED, "history entry"};
     }
     out.history.push_back(std::move(entry));
+    // A store written under a larger bound keeps its newest entries.
+    if (out.history.size() > limits.max_history) {
+      out.history.pop_front();
+    }
   }
 
   bool has_rebalance = false;
@@ -667,24 +840,14 @@ StoreDefect write_store_file_atomic(const std::filesystem::path& path,
       return fail(error, StoreDefect::IO_ERROR, "cannot create store directory");
     }
   }
-  const std::filesystem::path temp =
-      path.string() + ".tmp." + std::to_string(g_temp_counter.fetch_add(1));
-  {
-    std::ofstream out(temp, std::ios::binary | std::ios::trunc);
-    if (!out) {
-      return fail(error, StoreDefect::IO_ERROR, "cannot open temporary store file");
-    }
-    out.write(reinterpret_cast<const char*>(image.data()),
-              static_cast<std::streamsize>(image.size()));
-    out.flush();
-    if (!out) {
-      out.close();
-      std::filesystem::remove(temp, ec);
-      return fail(error, StoreDefect::IO_ERROR, "cannot write temporary store file");
-    }
+  // Built from the native path: a narrow copy of it cannot name every directory.
+  std::filesystem::path temp = path;
+  temp += ".tmp." + std::to_string(g_temp_counter.fetch_add(1));
+  if (!write_image(temp, image)) {
+    std::filesystem::remove(temp, ec);
+    return fail(error, StoreDefect::IO_ERROR, "cannot write temporary store file");
   }
-  std::filesystem::rename(temp, path, ec);
-  if (ec) {
+  if (!replace_file(temp, path)) {
     std::filesystem::remove(temp, ec);
     return fail(error, StoreDefect::IO_ERROR, "cannot replace store file atomically");
   }
@@ -693,28 +856,7 @@ StoreDefect write_store_file_atomic(const std::filesystem::path& path,
 
 StoreDefect read_store_file(const std::filesystem::path& path, std::vector<std::uint8_t>& bytes,
                             std::string& error) {
-  std::error_code ec;
-  if (!std::filesystem::exists(path, ec)) {
-    return fail(error, StoreDefect::IO_ERROR, "store file does not exist");
-  }
-  std::ifstream in(path, std::ios::binary);
-  if (!in) {
-    return fail(error, StoreDefect::IO_ERROR, "cannot open store file");
-  }
-  in.seekg(0, std::ios::end);
-  const std::streamoff size = in.tellg();
-  if (size < 0) {
-    return fail(error, StoreDefect::IO_ERROR, "cannot size store file");
-  }
-  in.seekg(0, std::ios::beg);
-  bytes.assign(static_cast<std::size_t>(size), 0);
-  if (size > 0) {
-    in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size));
-    if (!in) {
-      return fail(error, StoreDefect::IO_ERROR, "cannot read store file");
-    }
-  }
-  return StoreDefect::NONE;
+  return read_image(path, std::numeric_limits<std::uint64_t>::max(), bytes, error);
 }
 
 namespace detail {
@@ -764,12 +906,17 @@ StoreDefect decode_governor_payload(std::span<const std::uint8_t> bytes,
     return StoreDefect::STRUCTURE;
   }
   groups.clear();
+  std::set<GroupKey> keys;
   for (std::uint32_t index = 0; index < group_count; ++index) {
     GroupState group;
     const GroupDecodeResult result = decode_group(decoder, limits, group);
     if (result.defect != StoreDefect::NONE) {
       detail = result.detail;
       return result.defect;
+    }
+    if (!keys.insert(group.key).second) {
+      detail = "duplicate group key";
+      return StoreDefect::STRUCTURE;
     }
     if (!groups.emplace(group.id, std::move(group)).second) {
       detail = "duplicate group";
@@ -781,12 +928,13 @@ StoreDefect decode_governor_payload(std::span<const std::uint8_t> bytes,
     return StoreDefect::TRUNCATED;
   }
   std::uint32_t attempt_count = 0;
-  if (!decoder.u32(attempt_count) || attempt_count > limits.max_attempts_remembered) {
+  if (!decoder.u32(attempt_count)) {
     detail = "attempt count";
-    return StoreDefect::STRUCTURE;
+    return StoreDefect::TRUNCATED;
   }
   // Attempt records are validated but not re-installed: live idempotency memory
-  // is not live authority, and the bounded window restarts empty.
+  // is not live authority, and the bounded window restarts empty.  Their number is
+  // the window of the writer, which may have been larger than this one.
   for (std::uint32_t index = 0; index < attempt_count; ++index) {
     std::array<std::uint8_t, 16> raw{};
     std::array<std::uint8_t, 32> digest{};
@@ -843,7 +991,12 @@ LoadReport EcmpGovernor::load(const std::filesystem::path& path) {
   LoadReport report;
   std::vector<std::uint8_t> bytes;
   std::string error;
-  StoreDefect defect = read_store_file(path, bytes, error);
+  // One byte more than the largest image that can be accepted.
+  StoreDefect defect =
+      read_image(path,
+                 kStoreHeaderBytes + kStoreTagBytes + std::uint64_t{1} +
+                     state_->limits.max_persistence_record_bytes,
+                 bytes, error);
   if (defect != StoreDefect::NONE) {
     report.detail = error;
     report.outcome = Outcome::STORE_ERROR;

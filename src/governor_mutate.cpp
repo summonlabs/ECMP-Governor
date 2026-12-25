@@ -18,7 +18,16 @@ using detail::GovernorState;
 using detail::MemberEntry;
 using detail::RefreshContext;
 
-constexpr std::string_view kAttemptDomain = "ecmp.attempt.v1";
+constexpr std::string_view kAttemptDomain = "ecmp.attempt.v1.";
+
+// The attempt digest covers the operation as well as its payload: several
+// operations share one payload layout, and an attempt of one of them is never a
+// replay of another.
+template <class Request>
+Digest attempt_digest(std::string_view operation, const Request& request) {
+  return domain_digest(std::string(kAttemptDomain) + std::string(operation),
+                       encode_payload(request));
+}
 
 void add_condition(MutationResult& result, ConditionCode code, std::string subject = {},
                    std::uint64_t observed = 0, std::uint64_t expected = 0) {
@@ -91,22 +100,46 @@ bool authorize_context(const GovernorState& state, const AuthorityContext& autho
     return false;
   }
   // A group-scoped grant can be checked before the group is even looked up.
-  if (authority.scope.kind == ScopeKind::GROUP && requested_group != nullptr &&
-      !(authority.scope.group == *requested_group)) {
-    result = reject(Outcome::UNAUTHORIZED, ConditionCode::SCOPE_DENIED,
-                    authority.scope.render());
+  for (const AuthorityScope* scope : {&authority.scope, &it->second.registration.scope}) {
+    if (scope->kind == ScopeKind::GROUP && requested_group != nullptr &&
+        !(scope->group == *requested_group)) {
+      result = reject(Outcome::UNAUTHORIZED, ConditionCode::SCOPE_DENIED, scope->render());
+      return false;
+    }
+  }
+  return true;
+}
+
+// Both the scope the request presents and the scope the publisher was actually
+// granted must cover the group: a caller cannot widen its own grant.
+bool authorize_scope(const GovernorState& state, const AuthorityContext& authority,
+                     const GroupKey& key, const ECMPGroupId& group_id, MutationResult& result) {
+  if (!authority.scope.covers(key, group_id)) {
+    result = reject(Outcome::UNAUTHORIZED, ConditionCode::SCOPE_DENIED, authority.scope.render());
+    return false;
+  }
+  const auto it = state.publishers.find(authority.publisher);
+  if (it == state.publishers.end() || !it->second.registration.scope.covers(key, group_id)) {
+    result = reject(Outcome::UNAUTHORIZED, ConditionCode::SCOPE_DENIED, "registration");
     return false;
   }
   return true;
 }
 
-bool authorize_scope(const AuthorityContext& authority, const GroupKey& key,
-                     const ECMPGroupId& group_id, MutationResult& result) {
-  if (authority.scope.covers(key, group_id)) {
-    return true;
+// The cost policy generation last reported under a scope that covers the group.
+std::optional<CostPolicyGeneration> reported_cost_policy(const GovernorState& state,
+                                                         const GroupKey& key,
+                                                         const ECMPGroupId& group_id) {
+  const auto found = state.current_cost_policy.find(key.cost_class);
+  if (found == state.current_cost_policy.end()) {
+    return std::nullopt;
   }
-  result = reject(Outcome::UNAUTHORIZED, ConditionCode::SCOPE_DENIED, authority.scope.render());
-  return false;
+  for (auto report = found->second.rbegin(); report != found->second.rend(); ++report) {
+    if (report->scope.covers(key, group_id)) {
+      return report->generation;
+    }
+  }
+  return std::nullopt;
 }
 
 bool handle_attempt(GovernorState& state, const AuthorityContext& authority, const Digest& payload,
@@ -402,11 +435,69 @@ MemberSpec spec_of(const MemberRecord& record) {
   return spec;
 }
 
+// `working` is a private copy of the group: a mutation changes only the copy, and
+// publish_group makes it the state of the group once nothing can refuse any more.
 struct GroupPreamble {
   MutationResult result;
   GroupState* group = nullptr;
-  std::uint32_t declared_before = 0;
+  GroupState working;
 };
+
+// Marks an entry whose upstream facts have just been validated.  Without live
+// group authority no proof counts before explicit revalidation.
+void mark_proven(MemberEntry& entry, bool authority_current) {
+  entry.path_authority_current = authority_current;
+  entry.path_authority_authorized = authority_current;
+  entry.multipath_current = authority_current;
+  entry.cost_current = authority_current;
+}
+
+// Drops the group level staleness causes that no declared member carries any more.
+void drop_settled_causes(GroupState& group) {
+  if (!group.currentness.authority_current()) {
+    return;
+  }
+  bool declared = false;
+  bool path_stale = false;
+  bool multipath_stale = false;
+  for (const MemberEntry& entry : group.members) {
+    if (entry.record.declared) {
+      declared = true;
+      path_stale = path_stale || !entry.path_authority_current;
+      multipath_stale = multipath_stale || !entry.multipath_current;
+    }
+  }
+  if (!path_stale) {
+    group.currentness.remove(CurrentnessCause::STALE_PATH_AUTHORITY);
+  }
+  if (declared && !multipath_stale) {
+    group.currentness.remove(CurrentnessCause::STALE_MULTIPATH_SET);
+  }
+}
+
+bool is_closing_event(GroupEvent event) noexcept {
+  return event == GroupEvent::WITHDRAW || event == GroupEvent::COMPLETE_WITHDRAW ||
+         event == GroupEvent::REVOKE || event == GroupEvent::SUPERSEDE ||
+         event == GroupEvent::RETIRE;
+}
+
+// Refreshes a changed copy.  Without live group authority no member is active, but
+// the durable desired map survives until revalidation: its remaining owners keep
+// it, and only the buckets of members that are no longer declared move.
+std::optional<Outcome> refresh_copy(GovernorState& state, GroupState& group,
+                                    RefreshContext context, ConditionList& conditions) {
+  if (!group.currentness.authority_current() && !is_closing_event(context.event)) {
+    std::vector<ECMPMemberId> owners;
+    for (const MemberEntry& entry : group.members) {
+      if (entry.record.declared &&
+          group.assignment.owned_bucket_count(entry.record.member) != 0) {
+        owners.push_back(entry.record.member);
+      }
+    }
+    context.assignment_members = std::move(owners);
+  }
+  return detail::refresh_group(state, group, context, conditions);
+}
 
 bool group_preamble(GovernorState& state, const AuthorityContext& authority, const ECMPGroupId& id,
                     Capability capability, const Digest& payload, GroupEvent event,
@@ -419,7 +510,7 @@ bool group_preamble(GovernorState& state, const AuthorityContext& authority, con
     out.result = reject(Outcome::UNKNOWN_GROUP, ConditionCode::GROUP_UNKNOWN, id.to_text());
     return false;
   }
-  if (!authorize_scope(authority, group->key, id, out.result)) {
+  if (!authorize_scope(state, authority, group->key, id, out.result)) {
     return false;
   }
   if (handle_attempt(state, authority, payload, id, out.result)) {
@@ -432,7 +523,7 @@ bool group_preamble(GovernorState& state, const AuthorityContext& authority, con
     return false;
   }
   out.group = group;
-  out.declared_before = group->declared_count();
+  out.working = *group;
   return true;
 }
 
@@ -448,32 +539,46 @@ RefreshContext make_context(const GovernorState& state, const AuthorityContext& 
   return context;
 }
 
-MutationResult finish_group_mutation(GovernorState& state, GroupState& group,
-                                     std::uint32_t declared_before, RefreshContext context,
-                                     const AuthorityContext& authority, const Digest& payload,
-                                     Outcome success, std::string detail = {}) {
-  ConditionList conditions(state.limits.max_explanation_entries);
-  const auto failure = detail::refresh_group(state, group, context, conditions);
-  if (failure.has_value()) {
-    MutationResult result;
-    result.outcome = *failure;
-    result.conditions = conditions;
-    return result;
-  }
-  const std::uint32_t declared_after = group.declared_count();
-  if (declared_after >= declared_before) {
-    state.total_members += static_cast<std::uint64_t>(declared_after - declared_before);
-  } else {
-    state.total_members -= static_cast<std::uint64_t>(declared_before - declared_after);
-  }
-  evict_withdrawn(state, group);
+// Makes the refreshed copy the state of the group and records the attempt.
+MutationResult publish_group(GovernorState& state, GroupPreamble& preamble,
+                             const AuthorityContext& authority, const Digest& payload,
+                             Outcome success) {
+  GroupState& group = *preamble.group;
+  state.total_members -= group.declared_count();
+  group = std::move(preamble.working);
+  state.total_members += group.declared_count();
   state.index_group_paths(group);
   MutationResult result;
   result.outcome = success;
-  result.detail = std::move(detail);
   fill_group(result, group);
   remember_attempt(state, authority, payload, group.id, result);
   return result;
+}
+
+std::optional<MutationResult> refresh_working(GovernorState& state, GroupPreamble& preamble,
+                                              const RefreshContext& context) {
+  evict_withdrawn(state, preamble.working);
+  drop_settled_causes(preamble.working);
+  ConditionList conditions(state.limits.max_explanation_entries);
+  const auto failure = refresh_copy(state, preamble.working, context, conditions);
+  if (!failure.has_value()) {
+    return std::nullopt;
+  }
+  MutationResult result;
+  result.outcome = *failure;
+  result.conditions = conditions;
+  return result;
+}
+
+MutationResult finish_group_mutation(GovernorState& state, GroupPreamble& preamble,
+                                     const RefreshContext& context,
+                                     const AuthorityContext& authority, const Digest& payload,
+                                     Outcome success) {
+  const auto failure = refresh_working(state, preamble, context);
+  if (failure.has_value()) {
+    return *failure;
+  }
+  return publish_group(state, preamble, authority, payload, success);
 }
 
 MutationResult no_change(GovernorState& state, GroupState& group, const AuthorityContext& authority,
@@ -514,6 +619,27 @@ bool authorize_upstream(const GovernorState& state, CoordinatorEpoch epoch,
   return true;
 }
 
+// Applies one upstream notice to one group, on a copy: a group that refuses keeps its
+// state, and the notice still reaches the other groups.
+std::optional<Outcome> refresh_from_notice(GovernorState& state, GroupState& group,
+                                           GroupState changed, ChangeReason reason,
+                                           GroupEvent event, const PublisherId& publisher,
+                                           const WorkerBootId& worker_boot,
+                                           ConditionList& conditions) {
+  RefreshContext context;
+  context.reason = reason;
+  context.event = event;
+  context.publisher = publisher;
+  context.worker_boot = worker_boot;
+  context.epoch = state.epoch;
+  context.bind_authority = false;
+  const auto failure = refresh_copy(state, changed, context, conditions);
+  if (!failure.has_value()) {
+    group = std::move(changed);
+  }
+  return failure;
+}
+
 const AuthorityScope& scope_of(const GovernorState& state, const PublisherId& publisher) {
   static const AuthorityScope kDenyAll{};
   const auto it = state.publishers.find(publisher);
@@ -529,13 +655,10 @@ MutationResult EcmpGovernor::create_group(const CreateGroupRequest& request) {
   std::unique_lock lock(state_->mutex);
   GovernorState& state = *state_;
   const AuthorityContext& authority = request.authority;
-  const Digest payload = domain_digest(kAttemptDomain, encode_payload(request));
+  const Digest payload = attempt_digest("create", request);
   MutationResult result;
 
   if (!authorize_context(state, authority, Capability::MUTATE_GROUP, &request.group, result)) {
-    return result;
-  }
-  if (handle_attempt(state, authority, payload, request.group, result)) {
     return result;
   }
   if (request.group.is_nil()) {
@@ -544,7 +667,10 @@ MutationResult EcmpGovernor::create_group(const CreateGroupRequest& request) {
   if (!request.key.is_well_formed()) {
     return reject(Outcome::MALFORMED_REQUEST, ConditionCode::MALFORMED_IDENTITY, "group_key");
   }
-  if (!authorize_scope(authority, request.key, request.group, result)) {
+  if (!authorize_scope(state, authority, request.key, request.group, result)) {
+    return result;
+  }
+  if (handle_attempt(state, authority, payload, request.group, result)) {
     return result;
   }
   if (!request.cost_semantics.is_well_formed()) {
@@ -601,6 +727,13 @@ MutationResult EcmpGovernor::create_group(const CreateGroupRequest& request) {
   }
   if (state.key_index.find(request.key) != state.key_index.end()) {
     return reject(Outcome::DUPLICATE_GROUP, ConditionCode::GROUP_DUPLICATE, "group_key");
+  }
+  const std::optional<CostPolicyGeneration> policy =
+      reported_cost_policy(state, request.key, request.group);
+  if (policy.has_value() && !(*policy == request.cost_semantics.binding.policy_generation)) {
+    return reject(Outcome::STALE_COST_GENERATION, ConditionCode::COST_POLICY_STALE,
+                  "cost_semantics", request.cost_semantics.binding.policy_generation.value(),
+                  policy->value());
   }
 
   std::vector<MemberEntry> entries;
@@ -689,13 +822,13 @@ MutationResult EcmpGovernor::create_group(const CreateGroupRequest& request) {
 MutationResult EcmpGovernor::add_member(const AddMemberRequest& request) {
   std::unique_lock lock(state_->mutex);
   GovernorState& state = *state_;
-  const Digest payload = domain_digest(kAttemptDomain, encode_payload(request));
+  const Digest payload = attempt_digest("add-member", request);
   GroupPreamble preamble;
   if (!group_preamble(state, request.authority, request.group, Capability::MUTATE_GROUP, payload,
                       GroupEvent::ADD_MEMBER, preamble)) {
     return preamble.result;
   }
-  GroupState& group = *preamble.group;
+  GroupState& group = preamble.working;
   const MemberSpec& spec = request.member;
   MemberEntry* existing = group.find_member(spec.member);
   if (existing != nullptr && existing->record.declared) {
@@ -720,13 +853,14 @@ MutationResult EcmpGovernor::add_member(const AddMemberRequest& request) {
   if (invalid.has_value()) {
     return *invalid;
   }
+  if (group.currentness.has(CurrentnessCause::STALE_COST_CLASS)) {
+    return reject(Outcome::STALE_COST_GENERATION, ConditionCode::COST_POLICY_STALE,
+                  spec.member.to_text());
+  }
 
   MemberEntry entry;
   entry.record = detail::make_record(spec, spec.administratively_enabled);
-  entry.path_authority_current = true;
-  entry.path_authority_authorized = true;
-  entry.multipath_current = true;
-  entry.cost_current = true;
+  mark_proven(entry, group.currentness.authority_current());
   if (existing != nullptr) {
     *existing = std::move(entry);
   } else {
@@ -736,20 +870,20 @@ MutationResult EcmpGovernor::add_member(const AddMemberRequest& request) {
 
   RefreshContext context =
       make_context(state, request.authority, ChangeReason::ADD_MEMBER, GroupEvent::ADD_MEMBER);
-  return finish_group_mutation(state, group, preamble.declared_before, context, request.authority,
-                               payload, Outcome::MEMBER_ADDED);
+  return finish_group_mutation(state, preamble, context, request.authority, payload,
+                               Outcome::MEMBER_ADDED);
 }
 
 MutationResult EcmpGovernor::remove_member(const RemoveMemberRequest& request) {
   std::unique_lock lock(state_->mutex);
   GovernorState& state = *state_;
-  const Digest payload = domain_digest(kAttemptDomain, encode_payload(request));
+  const Digest payload = attempt_digest("remove-member", request);
   GroupPreamble preamble;
   if (!group_preamble(state, request.authority, request.group, Capability::MUTATE_GROUP, payload,
                       GroupEvent::REMOVE_MEMBER, preamble)) {
     return preamble.result;
   }
-  GroupState& group = *preamble.group;
+  GroupState& group = preamble.working;
   MemberEntry* entry = group.find_member(request.member);
   if (entry == nullptr) {
     return reject(Outcome::UNKNOWN_MEMBER, ConditionCode::MEMBER_UNKNOWN,
@@ -767,14 +901,14 @@ MutationResult EcmpGovernor::remove_member(const RemoveMemberRequest& request) {
 
   RefreshContext context = make_context(state, request.authority, ChangeReason::REMOVE_MEMBER,
                                         GroupEvent::REMOVE_MEMBER);
-  return finish_group_mutation(state, group, preamble.declared_before, context, request.authority,
-                               payload, Outcome::MEMBER_REMOVED);
+  return finish_group_mutation(state, preamble, context, request.authority, payload,
+                               Outcome::MEMBER_REMOVED);
 }
 
 MutationResult EcmpGovernor::set_member_enabled(const SetMemberEnabledRequest& request) {
   std::unique_lock lock(state_->mutex);
   GovernorState& state = *state_;
-  const Digest payload = domain_digest(kAttemptDomain, encode_payload(request));
+  const Digest payload = attempt_digest("set-member-enabled", request);
   const GroupEvent event =
       request.enabled ? GroupEvent::ENABLE_MEMBER : GroupEvent::DISABLE_MEMBER;
   GroupPreamble preamble;
@@ -782,7 +916,7 @@ MutationResult EcmpGovernor::set_member_enabled(const SetMemberEnabledRequest& r
                       event, preamble)) {
     return preamble.result;
   }
-  GroupState& group = *preamble.group;
+  GroupState& group = preamble.working;
   MemberEntry* entry = group.find_member(request.member);
   if (entry == nullptr) {
     return reject(Outcome::UNKNOWN_MEMBER, ConditionCode::MEMBER_UNKNOWN,
@@ -793,7 +927,7 @@ MutationResult EcmpGovernor::set_member_enabled(const SetMemberEnabledRequest& r
                   request.member.to_text());
   }
   if (entry->record.administratively_enabled == request.enabled) {
-    return no_change(state, group, request.authority, payload);
+    return no_change(state, *preamble.group, request.authority, payload);
   }
   if (request.enabled) {
     // Re-enabling is never a blind restoration: the current Path Authority
@@ -808,10 +942,7 @@ MutationResult EcmpGovernor::set_member_enabled(const SetMemberEnabledRequest& r
     if (invalid.has_value()) {
       return *invalid;
     }
-    entry->path_authority_current = true;
-    entry->path_authority_authorized = true;
-    entry->multipath_current = true;
-    entry->cost_current = true;
+    mark_proven(*entry, group.currentness.authority_current());
   }
   entry->record.administratively_enabled = request.enabled;
 
@@ -819,165 +950,9 @@ MutationResult EcmpGovernor::set_member_enabled(const SetMemberEnabledRequest& r
       make_context(state, request.authority,
                    request.enabled ? ChangeReason::ENABLE_MEMBER : ChangeReason::DISABLE_MEMBER,
                    event);
-  return finish_group_mutation(state, group, preamble.declared_before, context, request.authority,
-                               payload,
+  return finish_group_mutation(state, preamble, context, request.authority, payload,
                                request.enabled ? Outcome::MEMBER_ENABLED
                                                : Outcome::MEMBER_DISABLED);
-}
-
-MutationResult EcmpGovernor::apply_membership_set(const MembershipSetRequest& request) {
-  std::unique_lock lock(state_->mutex);
-  GovernorState& state = *state_;
-  const Digest payload = domain_digest(kAttemptDomain, encode_payload(request));
-  GroupPreamble preamble;
-  if (!group_preamble(state, request.authority, request.group, Capability::MUTATE_GROUP, payload,
-                      GroupEvent::ADD_MEMBER, preamble)) {
-    return preamble.result;
-  }
-  GroupState& group = *preamble.group;
-
-  for (std::size_t left = 0; left < request.members.size(); ++left) {
-    if (!request.members[left].is_well_formed()) {
-      return reject(Outcome::MALFORMED_REQUEST, ConditionCode::MALFORMED_IDENTITY,
-                    request.members[left].member.to_text());
-    }
-    for (std::size_t right = left + 1; right < request.members.size(); ++right) {
-      if (request.members[left].member == request.members[right].member) {
-        return reject(Outcome::DUPLICATE_MEMBER, ConditionCode::MEMBER_DUPLICATE,
-                      request.members[left].member.to_text());
-      }
-    }
-  }
-  if (request.members.size() > state.limits.max_members_per_group) {
-    return reject(Outcome::RESOURCE_LIMIT, ConditionCode::MEMBER_SET_LIMIT, "members",
-                  request.members.size(), state.limits.max_members_per_group);
-  }
-  if (request.members.size() > group.bucket_count.value()) {
-    return reject(Outcome::RESOURCE_LIMIT, ConditionCode::BUCKET_LIMIT, "members",
-                  request.members.size(), group.bucket_count.value());
-  }
-
-  std::uint32_t changes = 0;
-  for (const MemberSpec& spec : request.members) {
-    const MemberEntry* existing = group.find_member(spec.member);
-    if (existing == nullptr || !existing->record.declared) {
-      ++changes;
-      continue;
-    }
-    if (!(existing->record.path == spec.path)) {
-      return reject(Outcome::MALFORMED_REQUEST, ConditionCode::MALFORMED_PAYLOAD,
-                    spec.member.to_text());
-    }
-    if (existing->record.administratively_enabled != spec.administratively_enabled ||
-        !(existing->record.path_authority == spec.path_authority) ||
-        !(existing->record.member_generation == spec.member_generation) ||
-        !(existing->record.cost == spec.cost)) {
-      ++changes;
-    }
-  }
-  for (const MemberEntry& entry : group.members) {
-    if (!entry.record.declared) {
-      continue;
-    }
-    const bool present =
-        std::any_of(request.members.begin(), request.members.end(),
-                    [&entry](const MemberSpec& spec) { return spec.member == entry.record.member; });
-    if (!present) {
-      ++changes;
-    }
-  }
-  if (changes > state.limits.max_batch_size) {
-    return reject(Outcome::RESOURCE_LIMIT, ConditionCode::BATCH_LIMIT, "changes", changes,
-                  state.limits.max_batch_size);
-  }
-  for (const MemberSpec& spec : request.members) {
-    const auto invalid =
-        validate_spec(state, spec, group.cost_semantics, group.canonical_cost, group.source,
-                      group.multipath_set, group.multipath_generation);
-    if (invalid.has_value()) {
-      return *invalid;
-    }
-  }
-
-  GroupState trial = group;
-  const std::uint64_t committed_before = state.committed_rebalances;
-  std::uint32_t added = 0;
-  std::uint32_t removed = 0;
-
-  for (MemberEntry& entry : trial.members) {
-    if (!entry.record.declared) {
-      continue;
-    }
-    const auto spec = std::find_if(
-        request.members.begin(), request.members.end(),
-        [&entry](const MemberSpec& candidate) { return candidate.member == entry.record.member; });
-    if (spec == request.members.end()) {
-      entry.record.declared = false;
-      entry.record.administratively_enabled = true;
-      ++removed;
-    }
-  }
-  for (const MemberSpec& spec : request.members) {
-    MemberEntry* entry = trial.find_member(spec.member);
-    if (entry == nullptr) {
-      MemberEntry fresh;
-      fresh.record = detail::make_record(spec, spec.administratively_enabled);
-      fresh.path_authority_current = true;
-      fresh.path_authority_authorized = true;
-      fresh.multipath_current = true;
-      fresh.cost_current = true;
-      trial.members.push_back(std::move(fresh));
-      ++added;
-      continue;
-    }
-    if (!entry->record.declared) {
-      ++added;
-    }
-    entry->record = detail::make_record(spec, spec.administratively_enabled);
-    entry->path_authority_current = true;
-    entry->path_authority_authorized = true;
-    entry->multipath_current = true;
-    entry->cost_current = true;
-  }
-  sort_members(trial.members);
-
-  RefreshContext context =
-      make_context(state, request.authority,
-                   added > 0 ? ChangeReason::ADD_MEMBER : ChangeReason::REMOVE_MEMBER,
-                   added > 0 ? GroupEvent::ADD_MEMBER : GroupEvent::REMOVE_MEMBER);
-  ConditionList conditions(state.limits.max_explanation_entries);
-  const auto failure = detail::refresh_group(state, trial, context, conditions);
-  if (failure.has_value()) {
-    state.committed_rebalances = committed_before;
-    MutationResult result;
-    result.outcome = *failure;
-    result.conditions = conditions;
-    return result;
-  }
-  const bool assignment_changed = trial.assignment_generation != group.assignment_generation;
-  const std::uint64_t churn =
-      assignment_changed && trial.last_rebalance.has_value() ? trial.last_rebalance->churn : 0;
-  if (churn > state.limits.max_rebalance_moves) {
-    state.committed_rebalances = committed_before;
-    return reject(Outcome::RESOURCE_LIMIT, ConditionCode::CHURN_LIMIT, "churn", churn,
-                  state.limits.max_rebalance_moves);
-  }
-
-  group = std::move(trial);
-  const std::uint32_t declared_after = group.declared_count();
-  if (declared_after >= preamble.declared_before) {
-    state.total_members += static_cast<std::uint64_t>(declared_after - preamble.declared_before);
-  } else {
-    state.total_members -= static_cast<std::uint64_t>(preamble.declared_before - declared_after);
-  }
-  evict_withdrawn(state, group);
-  state.index_group_paths(group);
-
-  MutationResult result;
-  result.outcome = assignment_changed ? Outcome::REBALANCED : Outcome::NO_CHANGE;
-  fill_group(result, group);
-  remember_attempt(state, request.authority, payload, group.id, result);
-  return result;
 }
 
 namespace {
@@ -1001,8 +976,8 @@ struct TargetApplication {
 };
 
 // Validates a desired declared member set against the current group: structural
-// well-formedness, path stability for already declared members, upstream
-// bindings and cost-class compatibility.
+// well-formedness, path stability for already declared members, the member
+// limits, upstream bindings and cost-class compatibility.
 std::optional<MutationResult> validate_target_set(const GovernorState& state,
                                                   const GroupState& group,
                                                   const std::vector<MemberSpec>& specs) {
@@ -1025,6 +1000,16 @@ std::optional<MutationResult> validate_target_set(const GovernorState& state,
   if (specs.size() > group.bucket_count.value()) {
     return reject(Outcome::RESOURCE_LIMIT, ConditionCode::BUCKET_LIMIT, "members", specs.size(),
                   group.bucket_count.value());
+  }
+  const std::uint64_t declared = group.declared_count();
+  if (specs.size() > declared &&
+      state.total_members - declared + specs.size() > state.limits.max_total_members) {
+    return reject(Outcome::RESOURCE_LIMIT, ConditionCode::GROUP_LIMIT, "total_members",
+                  state.total_members - declared + specs.size(), state.limits.max_total_members);
+  }
+  if (!specs.empty() && group.currentness.has(CurrentnessCause::STALE_COST_CLASS)) {
+    return reject(Outcome::STALE_COST_GENERATION, ConditionCode::COST_POLICY_STALE,
+                  specs.front().member.to_text());
   }
   for (const MemberSpec& spec : specs) {
     const MemberEntry* existing = group.find_member(spec.member);
@@ -1075,6 +1060,7 @@ std::uint32_t count_target_changes(const GovernorState& state, const GroupState&
 
 TargetApplication apply_target_set(GroupState& group, const std::vector<MemberSpec>& specs) {
   TargetApplication application;
+  const bool authority_current = group.currentness.authority_current();
   for (MemberEntry& entry : group.members) {
     if (!entry.record.declared) {
       continue;
@@ -1093,10 +1079,7 @@ TargetApplication apply_target_set(GroupState& group, const std::vector<MemberSp
     if (entry == nullptr) {
       MemberEntry fresh;
       fresh.record = detail::make_record(spec, spec.administratively_enabled);
-      fresh.path_authority_current = true;
-      fresh.path_authority_authorized = true;
-      fresh.multipath_current = true;
-      fresh.cost_current = true;
+      mark_proven(fresh, authority_current);
       group.members.push_back(std::move(fresh));
       ++application.added;
       continue;
@@ -1105,10 +1088,7 @@ TargetApplication apply_target_set(GroupState& group, const std::vector<MemberSp
       ++application.added;
     }
     entry->record = detail::make_record(spec, spec.administratively_enabled);
-    entry->path_authority_current = true;
-    entry->path_authority_authorized = true;
-    entry->multipath_current = true;
-    entry->cost_current = true;
+    mark_proven(*entry, authority_current);
   }
   sort_members(group.members);
   return application;
@@ -1124,11 +1104,13 @@ std::vector<MemberSpec> canonical_specs(const std::vector<MemberSpec>& specs) {
 }
 
 RebalancePlanId derive_plan_id(const ECMPGroupId& group, MembershipGeneration from_membership,
-                               AssignmentGeneration from_assignment, const Digest& target_digest) {
+                               AssignmentGeneration from_assignment,
+                               AuthorityGeneration from_authority, const Digest& target_digest) {
   Encoder encoder;
   encoder.raw(group.bytes());
   encoder.u64(from_membership.value());
   encoder.u64(from_assignment.value());
+  encoder.u64(from_authority.value());
   encoder.raw(target_digest.bytes());
   const Digest digest = domain_digest("ecmp.rebalance-plan.v1", encoder.bytes());
   std::array<std::uint8_t, 16> raw{};
@@ -1138,16 +1120,74 @@ RebalancePlanId derive_plan_id(const ECMPGroupId& group, MembershipGeneration fr
 
 }  // namespace
 
+MutationResult EcmpGovernor::apply_membership_set(const MembershipSetRequest& request) {
+  std::unique_lock lock(state_->mutex);
+  GovernorState& state = *state_;
+  const Digest payload = attempt_digest("membership-set", request);
+  GroupPreamble preamble;
+  if (!group_preamble(state, request.authority, request.group, Capability::MUTATE_GROUP, payload,
+                      GroupEvent::ADD_MEMBER, preamble)) {
+    return preamble.result;
+  }
+  const GroupState& current = *preamble.group;
+  GroupState& group = preamble.working;
+
+  const auto invalid = validate_target_set(state, group, request.members);
+  if (invalid.has_value()) {
+    return *invalid;
+  }
+  const std::uint32_t changes = count_target_changes(state, group, request.members);
+  if (changes > state.limits.max_batch_size) {
+    return reject(Outcome::RESOURCE_LIMIT, ConditionCode::BATCH_LIMIT, "changes", changes,
+                  state.limits.max_batch_size);
+  }
+
+  const std::uint64_t committed_before = state.committed_rebalances;
+  const TargetApplication application = apply_target_set(group, request.members);
+  RefreshContext context = make_context(state, request.authority, ChangeReason::REVALIDATION,
+                                        GroupEvent::REVALIDATE);
+  Outcome membership_outcome = Outcome::REVALIDATED;
+  if (application.added > 0) {
+    context.reason = ChangeReason::ADD_MEMBER;
+    context.event = GroupEvent::ADD_MEMBER;
+    membership_outcome = Outcome::MEMBER_ADDED;
+  } else if (application.removed > 0) {
+    context.reason = ChangeReason::REMOVE_MEMBER;
+    context.event = GroupEvent::REMOVE_MEMBER;
+    membership_outcome = Outcome::MEMBER_REMOVED;
+  }
+  const auto failure = refresh_working(state, preamble, context);
+  if (failure.has_value()) {
+    state.committed_rebalances = committed_before;
+    return *failure;
+  }
+  const bool assignment_changed = group.assignment_generation != current.assignment_generation;
+  const std::uint64_t churn =
+      assignment_changed && group.last_rebalance.has_value() ? group.last_rebalance->churn : 0;
+  if (churn > state.limits.max_rebalance_moves) {
+    state.committed_rebalances = committed_before;
+    return reject(Outcome::RESOURCE_LIMIT, ConditionCode::CHURN_LIMIT, "churn", churn,
+                  state.limits.max_rebalance_moves);
+  }
+  if (!assignment_changed && group.membership_generation == current.membership_generation &&
+      group.lifecycle == current.lifecycle && group.currentness == current.currentness &&
+      detail::compute_membership_digest(group) == detail::compute_membership_digest(current)) {
+    return no_change(state, *preamble.group, request.authority, payload);
+  }
+  return publish_group(state, preamble, request.authority, payload,
+                       assignment_changed ? Outcome::REBALANCED : membership_outcome);
+}
+
 MutationResult EcmpGovernor::revalidate_group(const RevalidateGroupRequest& request) {
   std::unique_lock lock(state_->mutex);
   GovernorState& state = *state_;
-  const Digest payload = domain_digest(kAttemptDomain, encode_payload(request));
+  const Digest payload = attempt_digest("revalidate", request);
   GroupPreamble preamble;
   if (!group_preamble(state, request.authority, request.group, Capability::MUTATE_GROUP, payload,
                       GroupEvent::REVALIDATE, preamble)) {
     return preamble.result;
   }
-  GroupState& group = *preamble.group;
+  GroupState& group = preamble.working;
 
   if (request.members.size() > state.limits.max_batch_size) {
     return reject(Outcome::RESOURCE_LIMIT, ConditionCode::BATCH_LIMIT, "members",
@@ -1160,6 +1200,23 @@ MutationResult EcmpGovernor::revalidate_group(const RevalidateGroupRequest& requ
                       request.members[left].member.to_text());
       }
     }
+  }
+
+  // The set binding comes first: the members below are proved against it.
+  if (request.multipath_generation.has_value()) {
+    if (group.source != MembershipSource::MULTIPATH_FABRIC) {
+      return reject(Outcome::MALFORMED_REQUEST, ConditionCode::MULTIPATH_SET_STALE,
+                    "multipath_generation");
+    }
+    const auto current =
+        state.multipath == nullptr ? std::nullopt : state.multipath->generation(group.multipath_set);
+    if (!current.has_value() || !(*current == *request.multipath_generation)) {
+      return reject(Outcome::STALE_MULTIPATH_SET, ConditionCode::MULTIPATH_SET_STALE, "generation",
+                    current.has_value() ? current->value() : 0,
+                    request.multipath_generation->value());
+    }
+    group.multipath_generation = *request.multipath_generation;
+    group.currentness.remove(CurrentnessCause::STALE_MULTIPATH_SET);
   }
 
   // Cost-policy adoption.  A group may only move to a new cost policy generation
@@ -1192,9 +1249,9 @@ MutationResult EcmpGovernor::revalidate_group(const RevalidateGroupRequest& requ
                       update->member.to_text());
       }
     }
-    const auto current = state.current_cost_policy.find(group.cost_semantics.cost_class);
-    if (current == state.current_cost_policy.end() ||
-        current->second != reference.binding.policy_generation) {
+    const std::optional<CostPolicyGeneration> current =
+        reported_cost_policy(state, group.key, group.id);
+    if (!current.has_value() || !(*current == reference.binding.policy_generation)) {
       return reject(Outcome::STALE_COST_GENERATION, ConditionCode::COST_POLICY_STALE,
                     reference.binding.policy_generation.value() == 0
                         ? std::string("policy")
@@ -1203,6 +1260,11 @@ MutationResult EcmpGovernor::revalidate_group(const RevalidateGroupRequest& requ
     group.cost_semantics.binding = reference.binding;
     group.canonical_cost = reference.cost;
     group.currentness.remove(CurrentnessCause::STALE_COST_CLASS);
+  }
+  if (group.currentness.has(CurrentnessCause::STALE_COST_CLASS)) {
+    // Nothing but the full re-proof above restores equal-cost membership.
+    return reject(Outcome::STALE_COST_GENERATION, ConditionCode::COST_POLICY_STALE, "members",
+                  claim_updates.size(), group.declared_count());
   }
 
   for (const MemberRevalidation& update : request.members) {
@@ -1232,29 +1294,12 @@ MutationResult EcmpGovernor::revalidate_group(const RevalidateGroupRequest& requ
     entry->record.cost = spec.cost;
   }
 
-  if (request.multipath_generation.has_value()) {
-    if (group.source != MembershipSource::MULTIPATH_FABRIC) {
-      return reject(Outcome::MALFORMED_REQUEST, ConditionCode::MULTIPATH_SET_STALE,
-                    "multipath_generation");
-    }
-    const auto current =
-        state.multipath == nullptr ? std::nullopt : state.multipath->generation(group.multipath_set);
-    if (!current.has_value() || !(*current == *request.multipath_generation)) {
-      return reject(Outcome::STALE_MULTIPATH_SET, ConditionCode::MULTIPATH_SET_STALE, "generation",
-                    current.has_value() ? current->value() : 0,
-                    request.multipath_generation->value());
-    }
-    group.multipath_generation = *request.multipath_generation;
-    group.currentness.remove(CurrentnessCause::STALE_MULTIPATH_SET);
-  }
-
   // Explicit revalidation is what restores conservative currentness: the caller
   // has bound the current epoch, the current publisher authority, the current
   // path authority, the current multipath binding and the current cost policy.
   group.currentness.remove(CurrentnessCause::STALE_EPOCH);
   group.currentness.remove(CurrentnessCause::FENCED_PUBLISHER);
   group.currentness.remove(CurrentnessCause::REVALIDATION_REQUIRED);
-  group.currentness.remove(CurrentnessCause::STALE_COST_CLASS);
   for (MemberEntry& entry : group.members) {
     entry.cost_current = true;
   }
@@ -1262,20 +1307,20 @@ MutationResult EcmpGovernor::revalidate_group(const RevalidateGroupRequest& requ
 
   RefreshContext context =
       make_context(state, request.authority, ChangeReason::REVALIDATION, GroupEvent::REVALIDATE);
-  return finish_group_mutation(state, group, preamble.declared_before, context, request.authority,
-                               payload, Outcome::REVALIDATED);
+  return finish_group_mutation(state, preamble, context, request.authority, payload,
+                               Outcome::REVALIDATED);
 }
 
 MutationResult EcmpGovernor::plan_rebalance(const RebalancePlanRequest& request) {
   std::unique_lock lock(state_->mutex);
   GovernorState& state = *state_;
-  const Digest payload = domain_digest(kAttemptDomain, encode_payload(request));
+  const Digest payload = attempt_digest("plan", request);
   GroupPreamble preamble;
   if (!group_preamble(state, request.authority, request.group, Capability::MUTATE_GROUP, payload,
                       GroupEvent::PLAN_REBALANCE, preamble)) {
     return preamble.result;
   }
-  GroupState& group = *preamble.group;
+  GroupState& group = preamble.working;
   if (group.plan.has_value()) {
     return reject(Outcome::LIFECYCLE_VIOLATION, ConditionCode::PLAN_STALE, "plan_pending");
   }
@@ -1297,7 +1342,7 @@ MutationResult EcmpGovernor::plan_rebalance(const RebalancePlanRequest& request)
       application.added > 0 ? ChangeReason::ADD_MEMBER : ChangeReason::REMOVE_MEMBER,
       application.added > 0 ? GroupEvent::ADD_MEMBER : GroupEvent::REMOVE_MEMBER);
   ConditionList conditions(state.limits.max_explanation_entries);
-  const auto failure = detail::refresh_group(state, trial, trial_context, conditions);
+  const auto failure = refresh_copy(state, trial, trial_context, conditions);
   if (failure.has_value()) {
     state.committed_rebalances = committed_before;
     MutationResult result;
@@ -1317,9 +1362,11 @@ MutationResult EcmpGovernor::plan_rebalance(const RebalancePlanRequest& request)
   detail::PlanEntry plan;
   plan.from_membership = group.membership_generation;
   plan.from_assignment = group.assignment_generation;
-  plan.from_authority = group.authority_generation;
+  // Planning binds the caller's authority, exactly as the trial did: the plan
+  // belongs to the authority generation that results, not to the one before.
+  plan.from_authority = trial.authority_generation;
   plan.target_membership = trial.membership_generation;
-  plan.target_membership_digest = detail::compute_declared_digest(trial);
+  plan.target_membership_digest = detail::compute_membership_digest(trial);
   plan.target_members = canonical_specs(request.target_members);
   if (trial.assignment_generation != group.assignment_generation && trial.last_rebalance.has_value()) {
     plan.moves = trial.last_rebalance->moves;
@@ -1329,17 +1376,17 @@ MutationResult EcmpGovernor::plan_rebalance(const RebalancePlanRequest& request)
   plan.epoch = state.epoch;
   plan.publisher = request.authority.publisher;
   plan.plan = derive_plan_id(group.id, plan.from_membership, plan.from_assignment,
-                             plan.target_membership_digest);
+                             plan.from_authority, plan.target_membership_digest);
+  const RebalancePlanId planned = plan.plan;
   group.plan = std::move(plan);
 
   RefreshContext context = make_context(state, request.authority, ChangeReason::REVALIDATION,
                                         GroupEvent::PLAN_REBALANCE);
   MutationResult result =
-      finish_group_mutation(state, group, preamble.declared_before, context, request.authority,
-                            payload, Outcome::REBALANCE_PLANNED);
-  if (result.accepted() && result.group.has_value()) {
-    result.plan = group.plan.has_value() ? std::optional<RebalancePlanId>(group.plan->plan)
-                                         : std::nullopt;
+      finish_group_mutation(state, preamble, context, request.authority, payload,
+                            Outcome::REBALANCE_PLANNED);
+  if (result.accepted()) {
+    result.plan = planned;
   }
   return result;
 }
@@ -1347,13 +1394,13 @@ MutationResult EcmpGovernor::plan_rebalance(const RebalancePlanRequest& request)
 MutationResult EcmpGovernor::commit_rebalance(const RebalanceCommitRequest& request) {
   std::unique_lock lock(state_->mutex);
   GovernorState& state = *state_;
-  const Digest payload = domain_digest(kAttemptDomain, encode_payload(request));
+  const Digest payload = attempt_digest("commit", request);
   GroupPreamble preamble;
   if (!group_preamble(state, request.authority, request.group, Capability::MUTATE_GROUP, payload,
                       GroupEvent::COMMIT_REBALANCE, preamble)) {
     return preamble.result;
   }
-  GroupState& group = *preamble.group;
+  GroupState& group = preamble.working;
   if (!group.plan.has_value()) {
     return reject(Outcome::NO_PENDING_PLAN, ConditionCode::PLAN_MISSING, "plan");
   }
@@ -1375,33 +1422,47 @@ MutationResult EcmpGovernor::commit_rebalance(const RebalanceCommitRequest& requ
 
   const std::vector<MemberSpec> target = group.plan->target_members;
   const Digest predicted = group.plan->assignment_digest;
+  // The evidence of the plan may have moved without touching a generation of the
+  // group: no notice reaches a path that is not a member yet.
+  const auto moved = validate_target_set(state, group, target);
+  if (moved.has_value()) {
+    if (moved->outcome == Outcome::RESOURCE_LIMIT) {
+      return *moved;
+    }
+    MutationResult stale = reject(Outcome::STALE_PLAN, ConditionCode::PLAN_STALE, "target_members");
+    for (const Condition& condition : moved->conditions.entries()) {
+      stale.conditions.add(condition);
+    }
+    return stale;
+  }
   group.plan.reset();
   apply_target_set(group, target);
 
   RefreshContext context = make_context(state, request.authority, ChangeReason::REBALANCE_COMMIT,
                                         GroupEvent::COMMIT_REBALANCE);
-  MutationResult result =
-      finish_group_mutation(state, group, preamble.declared_before, context, request.authority,
-                            payload, Outcome::REBALANCED);
-  if (!result.accepted()) {
-    return result;
+  context.plan = request.plan;
+  const std::uint64_t committed_before = state.committed_rebalances;
+  const auto failure = refresh_working(state, preamble, context);
+  if (failure.has_value()) {
+    return *failure;
   }
   if (!(group.assignment.digest() == predicted)) {
+    state.committed_rebalances = committed_before;
     return reject(Outcome::INTERNAL_ERROR, ConditionCode::INTERNAL_INVARIANT, "assignment_digest");
   }
-  return result;
+  return publish_group(state, preamble, request.authority, payload, Outcome::REBALANCED);
 }
 
 MutationResult EcmpGovernor::abort_rebalance(const RebalanceAbortRequest& request) {
   std::unique_lock lock(state_->mutex);
   GovernorState& state = *state_;
-  const Digest payload = domain_digest(kAttemptDomain, encode_payload(request));
+  const Digest payload = attempt_digest("abort", request);
   GroupPreamble preamble;
   if (!group_preamble(state, request.authority, request.group, Capability::MUTATE_GROUP, payload,
                       GroupEvent::ABORT_REBALANCE, preamble)) {
     return preamble.result;
   }
-  GroupState& group = *preamble.group;
+  GroupState& group = preamble.working;
   if (!group.plan.has_value()) {
     return reject(Outcome::NO_PENDING_PLAN, ConditionCode::PLAN_MISSING, "plan");
   }
@@ -1411,14 +1472,14 @@ MutationResult EcmpGovernor::abort_rebalance(const RebalanceAbortRequest& reques
   group.plan.reset();
   RefreshContext context = make_context(state, request.authority, ChangeReason::PLAN_ABORTED,
                                         GroupEvent::ABORT_REBALANCE);
-  return finish_group_mutation(state, group, preamble.declared_before, context, request.authority,
-                               payload, Outcome::REBALANCE_ABORTED);
+  return finish_group_mutation(state, preamble, context, request.authority, payload,
+                               Outcome::REBALANCE_ABORTED);
 }
 
 MutationResult EcmpGovernor::withdraw_group(const GroupAdminRequest& request) {
   std::unique_lock lock(state_->mutex);
   GovernorState& state = *state_;
-  const Digest payload = domain_digest(kAttemptDomain, encode_payload(request));
+  const Digest payload = attempt_digest("withdraw", request);
   const bool completing = state.find_group(request.group) != nullptr &&
                           state.find_group(request.group)->lifecycle ==
                               GroupLifecycle::WITHDRAWING;
@@ -1429,7 +1490,7 @@ MutationResult EcmpGovernor::withdraw_group(const GroupAdminRequest& request) {
                       event, preamble)) {
     return preamble.result;
   }
-  GroupState& group = *preamble.group;
+  GroupState& group = preamble.working;
   if (completing) {
     for (MemberEntry& entry : group.members) {
       entry.record.declared = false;
@@ -1437,42 +1498,44 @@ MutationResult EcmpGovernor::withdraw_group(const GroupAdminRequest& request) {
     }
     group.currentness.add(CurrentnessCause::RETIRED);
   }
+  group.plan.reset();
   RefreshContext context =
       make_context(state, request.authority, ChangeReason::ADMIN_WITHDRAW, event);
-  return finish_group_mutation(state, group, preamble.declared_before, context, request.authority,
-                               payload, Outcome::WITHDRAWN_OK);
+  return finish_group_mutation(state, preamble, context, request.authority, payload,
+                               Outcome::WITHDRAWN_OK);
 }
 
 MutationResult EcmpGovernor::revoke_group(const GroupAdminRequest& request) {
   std::unique_lock lock(state_->mutex);
   GovernorState& state = *state_;
-  const Digest payload = domain_digest(kAttemptDomain, encode_payload(request));
+  const Digest payload = attempt_digest("revoke", request);
   GroupPreamble preamble;
   if (!group_preamble(state, request.authority, request.group, Capability::MUTATE_GROUP, payload,
                       GroupEvent::REVOKE, preamble)) {
     return preamble.result;
   }
-  GroupState& group = *preamble.group;
+  GroupState& group = preamble.working;
   for (MemberEntry& entry : group.members) {
     entry.record.administratively_enabled = false;
   }
+  group.plan.reset();
   group.currentness.add(CurrentnessCause::RETIRED);
   RefreshContext context =
       make_context(state, request.authority, ChangeReason::ADMIN_REVOKE, GroupEvent::REVOKE);
-  return finish_group_mutation(state, group, preamble.declared_before, context, request.authority,
-                               payload, Outcome::REVOKED_OK);
+  return finish_group_mutation(state, preamble, context, request.authority, payload,
+                               Outcome::REVOKED_OK);
 }
 
 MutationResult EcmpGovernor::retire_group(const GroupAdminRequest& request) {
   std::unique_lock lock(state_->mutex);
   GovernorState& state = *state_;
-  const Digest payload = domain_digest(kAttemptDomain, encode_payload(request));
+  const Digest payload = attempt_digest("retire", request);
   GroupPreamble preamble;
   if (!group_preamble(state, request.authority, request.group, Capability::MUTATE_GROUP, payload,
                       GroupEvent::RETIRE, preamble)) {
     return preamble.result;
   }
-  GroupState& group = *preamble.group;
+  GroupState& group = preamble.working;
   for (MemberEntry& entry : group.members) {
     entry.record.declared = false;
     entry.record.administratively_enabled = false;
@@ -1481,20 +1544,20 @@ MutationResult EcmpGovernor::retire_group(const GroupAdminRequest& request) {
   group.currentness.add(CurrentnessCause::RETIRED);
   RefreshContext context =
       make_context(state, request.authority, ChangeReason::ADMIN_WITHDRAW, GroupEvent::RETIRE);
-  return finish_group_mutation(state, group, preamble.declared_before, context, request.authority,
-                               payload, Outcome::RETIRED_OK);
+  return finish_group_mutation(state, preamble, context, request.authority, payload,
+                               Outcome::RETIRED_OK);
 }
 
 MutationResult EcmpGovernor::supersede_group(const GroupAdminRequest& request) {
   std::unique_lock lock(state_->mutex);
   GovernorState& state = *state_;
-  const Digest payload = domain_digest(kAttemptDomain, encode_payload(request));
+  const Digest payload = attempt_digest("supersede", request);
   GroupPreamble preamble;
   if (!group_preamble(state, request.authority, request.group, Capability::MUTATE_GROUP, payload,
                       GroupEvent::SUPERSEDE, preamble)) {
     return preamble.result;
   }
-  GroupState& group = *preamble.group;
+  GroupState& group = preamble.working;
   if (request.successor.is_nil() || request.successor == group.id) {
     return reject(Outcome::MALFORMED_REQUEST, ConditionCode::MALFORMED_IDENTITY, "successor");
   }
@@ -1503,13 +1566,21 @@ MutationResult EcmpGovernor::supersede_group(const GroupAdminRequest& request) {
     return reject(Outcome::UNKNOWN_GROUP, ConditionCode::GROUP_UNKNOWN,
                   request.successor.to_text());
   }
+  MutationResult denied;
+  if (!authorize_scope(state, request.authority, successor->key, successor->id, denied)) {
+    return denied;
+  }
   if (is_administratively_closed(successor->lifecycle) || successor->lifecycle ==
                                                               GroupLifecycle::RETIRED) {
     return reject(lifecycle_outcome(successor->lifecycle), ConditionCode::LIFECYCLE_DENIED,
                   request.successor.to_text());
   }
+  if (!successor->predecessor.is_nil()) {
+    // Lineage is kept in both directions, so a group succeeds one group only.
+    return reject(Outcome::LIFECYCLE_VIOLATION, ConditionCode::LIFECYCLE_DENIED,
+                  request.successor.to_text());
+  }
   group.successor = request.successor;
-  successor->predecessor = group.id;
   for (MemberEntry& entry : group.members) {
     entry.record.administratively_enabled = false;
   }
@@ -1517,8 +1588,12 @@ MutationResult EcmpGovernor::supersede_group(const GroupAdminRequest& request) {
   group.currentness.add(CurrentnessCause::RETIRED);
   RefreshContext context = make_context(state, request.authority, ChangeReason::SUPERSESSION,
                                         GroupEvent::SUPERSEDE);
-  return finish_group_mutation(state, group, preamble.declared_before, context, request.authority,
-                               payload, Outcome::SUPERSEDED_OK);
+  MutationResult result = finish_group_mutation(state, preamble, context, request.authority,
+                                                payload, Outcome::SUPERSEDED_OK);
+  if (result.accepted()) {
+    successor->predecessor = request.group;
+  }
+  return result;
 }
 
 MutationResult EcmpGovernor::notify_path_authority_change(const PathAuthorityChangeNotice& notice) {
@@ -1542,6 +1617,7 @@ MutationResult EcmpGovernor::notify_path_authority_change(const PathAuthorityCha
   const std::set<ECMPGroupId> dependents = found->second;
   const AuthorityScope& scope = scope_of(state, notice.publisher);
   std::uint32_t affected = 0;
+  std::optional<Outcome> refused;
   ConditionList conditions(state.limits.max_explanation_entries);
   for (const ECMPGroupId& id : dependents) {
     const auto group_it = state.groups.find(id);
@@ -1553,11 +1629,14 @@ MutationResult EcmpGovernor::notify_path_authority_change(const PathAuthorityCha
       conditions.add(make_condition(ConditionCode::SCOPE_DENIED, group.id.to_text()));
       continue;
     }
-    if (is_administratively_closed(group.lifecycle)) {
+    // Without live group authority every proof waits for explicit revalidation,
+    // which observes the path again.
+    if (is_administratively_closed(group.lifecycle) || !group.currentness.authority_current()) {
       continue;
     }
     bool changed = false;
-    for (MemberEntry& entry : group.members) {
+    std::vector<MemberEntry> members = group.members;
+    for (MemberEntry& entry : members) {
       if (!entry.record.declared || !(entry.record.path == notice.path)) {
         continue;
       }
@@ -1568,40 +1647,33 @@ MutationResult EcmpGovernor::notify_path_authority_change(const PathAuthorityCha
       }
     }
     bool any_stale = false;
-    for (const MemberEntry& entry : group.members) {
+    for (const MemberEntry& entry : members) {
       if (entry.record.declared && !entry.path_authority_current) {
         any_stale = true;
         break;
       }
     }
-    if (any_stale != group.currentness.has(CurrentnessCause::STALE_PATH_AUTHORITY)) {
-      if (any_stale) {
-        group.currentness.add(CurrentnessCause::STALE_PATH_AUTHORITY);
-      } else {
-        group.currentness.remove(CurrentnessCause::STALE_PATH_AUTHORITY);
-      }
-      changed = true;
-    }
-    if (!changed) {
+    if (!changed && any_stale == group.currentness.has(CurrentnessCause::STALE_PATH_AUTHORITY)) {
       continue;
     }
-    RefreshContext context;
-    context.reason = ChangeReason::PATH_INVALIDATION;
-    context.event = GroupEvent::INVALIDATE_PATH;
-    context.publisher = notice.publisher;
-    context.worker_boot = notice.worker_boot;
-    context.epoch = state.epoch;
-    context.bind_authority = false;
-    const auto failure = detail::refresh_group(state, group, context, conditions);
-    if (failure.has_value()) {
-      result.outcome = *failure;
-      result.conditions = conditions;
-      return result;
+    GroupState working = group;
+    working.members = std::move(members);
+    if (any_stale) {
+      working.currentness.add(CurrentnessCause::STALE_PATH_AUTHORITY);
+    } else {
+      working.currentness.remove(CurrentnessCause::STALE_PATH_AUTHORITY);
     }
-    state.index_group_paths(group);
+    const auto failure = refresh_from_notice(
+        state, group, std::move(working), ChangeReason::PATH_INVALIDATION,
+        GroupEvent::INVALIDATE_PATH, notice.publisher, notice.worker_boot, conditions);
+    if (failure.has_value()) {
+      refused = failure;
+      continue;
+    }
     ++affected;
   }
-  result.outcome = affected > 0 ? Outcome::REBALANCED : Outcome::NO_CHANGE;
+  result.outcome =
+      refused.value_or(affected > 0 ? Outcome::REBALANCED : Outcome::NO_CHANGE);
   result.conditions = conditions;
   result.detail = "affected_groups=" + std::to_string(affected);
   return result;
@@ -1626,6 +1698,7 @@ MutationResult EcmpGovernor::notify_multipath_set_change(const MultipathSetChang
   const std::set<ECMPGroupId> dependents = found->second;
   const AuthorityScope& scope = scope_of(state, notice.publisher);
   std::uint32_t affected = 0;
+  std::optional<Outcome> refused;
   ConditionList conditions(state.limits.max_explanation_entries);
   for (const ECMPGroupId& id : dependents) {
     const auto group_it = state.groups.find(id);
@@ -1638,14 +1711,16 @@ MutationResult EcmpGovernor::notify_multipath_set_change(const MultipathSetChang
       continue;
     }
     if (group.source != MembershipSource::MULTIPATH_FABRIC ||
-        is_administratively_closed(group.lifecycle)) {
+        is_administratively_closed(group.lifecycle) || !group.currentness.authority_current()) {
       continue;
     }
     bool stale = true;
+    bool generation_current = false;
     if (state.multipath != nullptr) {
       const auto current = state.multipath->generation(group.multipath_set);
       if (current.has_value() && (*current == group.multipath_generation)) {
         stale = false;
+        generation_current = true;
         for (const MemberEntry& entry : group.members) {
           if (entry.record.declared &&
               !state.multipath->contains(group.multipath_set, group.multipath_generation,
@@ -1657,38 +1732,42 @@ MutationResult EcmpGovernor::notify_multipath_set_change(const MultipathSetChang
       }
     }
     const bool had = group.currentness.has(CurrentnessCause::STALE_MULTIPATH_SET);
-    if (stale == had) {
+    bool changed = stale != had;
+    std::vector<MemberEntry> members = group.members;
+    for (MemberEntry& entry : members) {
+      if (!entry.record.declared || !stale) {
+        entry.multipath_current = true;
+        continue;
+      }
+      // Members that a revalidation proved beside an absent one keep that proof
+      // exactly as long as the bound generation still contains them.
+      const bool kept = had && entry.multipath_current && generation_current &&
+                        state.multipath->contains(group.multipath_set, group.multipath_generation,
+                                                  entry.record.path);
+      changed = changed || entry.multipath_current != kept;
+      entry.multipath_current = kept;
+    }
+    if (!changed) {
       continue;
     }
+    GroupState working = group;
+    working.members = std::move(members);
     if (stale) {
-      group.currentness.add(CurrentnessCause::STALE_MULTIPATH_SET);
-      for (MemberEntry& entry : group.members) {
-        if (entry.record.declared) {
-          entry.multipath_current = false;
-        }
-      }
+      working.currentness.add(CurrentnessCause::STALE_MULTIPATH_SET);
     } else {
-      group.currentness.remove(CurrentnessCause::STALE_MULTIPATH_SET);
-      for (MemberEntry& entry : group.members) {
-        entry.multipath_current = true;
-      }
+      working.currentness.remove(CurrentnessCause::STALE_MULTIPATH_SET);
     }
-    RefreshContext context;
-    context.reason = ChangeReason::MULTIPATH_INVALIDATION;
-    context.event = GroupEvent::INVALIDATE_MULTIPATH;
-    context.publisher = notice.publisher;
-    context.worker_boot = notice.worker_boot;
-    context.epoch = state.epoch;
-    context.bind_authority = false;
-    const auto failure = detail::refresh_group(state, group, context, conditions);
+    const auto failure = refresh_from_notice(
+        state, group, std::move(working), ChangeReason::MULTIPATH_INVALIDATION,
+        GroupEvent::INVALIDATE_MULTIPATH, notice.publisher, notice.worker_boot, conditions);
     if (failure.has_value()) {
-      result.outcome = *failure;
-      result.conditions = conditions;
-      return result;
+      refused = failure;
+      continue;
     }
     ++affected;
   }
-  result.outcome = affected > 0 ? Outcome::REBALANCED : Outcome::NO_CHANGE;
+  result.outcome =
+      refused.value_or(affected > 0 ? Outcome::REBALANCED : Outcome::NO_CHANGE);
   result.conditions = conditions;
   result.detail = "affected_groups=" + std::to_string(affected);
   return result;
@@ -1705,7 +1784,15 @@ MutationResult EcmpGovernor::notify_cost_generation_change(
   if (notice.cost_class.is_nil()) {
     return reject(Outcome::MALFORMED_REQUEST, ConditionCode::MALFORMED_IDENTITY, "cost_class");
   }
-  state.current_cost_policy[notice.cost_class] = notice.generation;
+  {
+    // The report counts for the groups its reporter has authority over.
+    const AuthorityScope& reporter = scope_of(state, notice.publisher);
+    std::vector<detail::CostPolicyReport>& reports = state.current_cost_policy[notice.cost_class];
+    std::erase_if(reports, [&reporter](const detail::CostPolicyReport& report) {
+      return report.scope == reporter;
+    });
+    reports.push_back(detail::CostPolicyReport{reporter, notice.generation});
+  }
 
   const auto found = state.cost_class_index.find(notice.cost_class);
   if (found == state.cost_class_index.end()) {
@@ -1716,6 +1803,7 @@ MutationResult EcmpGovernor::notify_cost_generation_change(
   const std::set<ECMPGroupId> dependents = found->second;
   const AuthorityScope& scope = scope_of(state, notice.publisher);
   std::uint32_t affected = 0;
+  std::optional<Outcome> refused;
   ConditionList conditions(state.limits.max_explanation_entries);
   for (const ECMPGroupId& id : dependents) {
     const auto group_it = state.groups.find(id);
@@ -1735,35 +1823,30 @@ MutationResult EcmpGovernor::notify_cost_generation_change(
     if (stale == had) {
       continue;
     }
+    GroupState working = group;
     if (stale) {
-      group.currentness.add(CurrentnessCause::STALE_COST_CLASS);
-      for (MemberEntry& entry : group.members) {
-        if (entry.record.declared) {
-          entry.cost_current = false;
-        }
-      }
+      working.currentness.add(CurrentnessCause::STALE_COST_CLASS);
     } else {
-      group.currentness.remove(CurrentnessCause::STALE_COST_CLASS);
-      for (MemberEntry& entry : group.members) {
-        entry.cost_current = true;
+      working.currentness.remove(CurrentnessCause::STALE_COST_CLASS);
+    }
+    // A proof lost with the group's live authority returns by revalidation only.
+    const bool proven = !stale && group.currentness.authority_current();
+    for (MemberEntry& entry : working.members) {
+      if (entry.record.declared) {
+        entry.cost_current = proven;
       }
     }
-    RefreshContext context;
-    context.reason = ChangeReason::COST_INVALIDATION;
-    context.event = GroupEvent::INVALIDATE_COST;
-    context.publisher = notice.publisher;
-    context.worker_boot = notice.worker_boot;
-    context.epoch = state.epoch;
-    context.bind_authority = false;
-    const auto failure = detail::refresh_group(state, group, context, conditions);
+    const auto failure = refresh_from_notice(
+        state, group, std::move(working), ChangeReason::COST_INVALIDATION,
+        GroupEvent::INVALIDATE_COST, notice.publisher, notice.worker_boot, conditions);
     if (failure.has_value()) {
-      result.outcome = *failure;
-      result.conditions = conditions;
-      return result;
+      refused = failure;
+      continue;
     }
     ++affected;
   }
-  result.outcome = affected > 0 ? Outcome::REBALANCED : Outcome::NO_CHANGE;
+  result.outcome =
+      refused.value_or(affected > 0 ? Outcome::REBALANCED : Outcome::NO_CHANGE);
   result.conditions = conditions;
   result.detail = "affected_groups=" + std::to_string(affected);
   return result;

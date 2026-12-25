@@ -13,6 +13,10 @@ std::string PathCost::to_text() const {
     magnitude = static_cast<std::uint64_t>(units);
   }
 
+  if (!is_well_formed()) {
+    // Such a value can only come from a peer or a caller; it has no decimal form.
+    return (negative ? "-" : "") + std::to_string(magnitude) + "e-" + std::to_string(scale);
+  }
   std::uint64_t divisor = 1;
   for (std::uint32_t index = 0; index < scale; ++index) {
     divisor *= 10u;

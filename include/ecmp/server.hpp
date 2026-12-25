@@ -31,14 +31,18 @@ class UpstreamNoticeHook {
 };
 
 struct CoordinatorServerOptions {
-  std::string host = "127.0.0.1";
+  std::string host = "127.0.0.1";  // loopback only: start() refuses any other host
   std::uint16_t port = 0;
   // Bounded protocol read budget for one frame.  A peer that stops mid-frame is
   // disconnected with an explicit PEER_TIMEOUT failure instead of pinning a
-  // session.
+  // session, and so is a peer that never registers and stays silent.  A registered
+  // worker may be silent between two requests for as long as it lives.
   std::uint32_t receive_deadline_ms = 5000;
   GovernorLimits limits;
-  std::filesystem::path store_path;  // empty disables durable autosave
+  // Empty disables durable autosave.  With autosave no mutation is confirmed before
+  // it is saved: when the save fails the answer is the refusal of the store, and the
+  // same attempt repeated later is saved before it is confirmed.
+  std::filesystem::path store_path;
   bool autosave = true;
   UpstreamNoticeHook* upstream_hook = nullptr;
   // 0 means "serve until stopped"; a positive value stops the coordinator after

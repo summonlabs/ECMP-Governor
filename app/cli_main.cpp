@@ -1,8 +1,11 @@
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <exception>
 #include <optional>
+#include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "ecmp/client.hpp"
@@ -23,19 +26,155 @@ void usage() {
       "commands:\n"
       "  version\n"
       "  store inspect --store FILE\n"
-      "  group list --port N [--publisher HEX --boot HEX]\n"
-      "  group show --port N --group-seed N [--publisher HEX --boot HEX]\n"
+      "  group list --port N\n"
+      "  group show --port N --group-seed N\n"
       "  group create --port N --group-seed N [--paths N] [--buckets N] [--min-active N]\n"
       "               [--generation N] [--multipath-set-seed N]\n"
-      "  member add|remove|disable|enable|revalidate --port N --group-seed N [...]\n"
-      "  rebalance --port N --group-seed N [--paths N]\n"
+      "  member add --port N --group-seed N --member-index N [--generation N]\n"
+      "  member remove|disable|enable --port N --group-seed N --member-index N\n"
+      "  member revalidate --port N --group-seed N [--paths N] [--generation N]\n"
+      "  rebalance --port N --group-seed N [--paths N] [--generation N]\n"
       "  explain --port N --group-seed N [--member-index N | --bucket N |\n"
       "          --last-rebalance | --authority]\n"
       "  snapshot --port N --group-seed N\n"
       "  diff --port N --group-seed N\n"
       "\n"
+      "Every command with --port also accepts --publisher HEX --boot HEX.  Only group\n"
+      "create, member and rebalance register that publisher; without the pair they use a\n"
+      "synthetic publisher with a fresh boot.  The coordinator fences the boot when the\n"
+      "command ends, so a boot serves one such command.\n"
+      "\n"
+      "Exit codes: 0 done, 1 refused, failed or not found, 2 wrong usage.\n"
+      "\n"
       "Synthetic fixtures are derived deterministically from the seeds, so the CLI,\n"
       "the worker and the examples address exactly the same identities.\n");
+}
+
+// What one command accepts.  Everything is checked before the coordinator is contacted.
+struct Shape {
+  std::string command;
+  std::string sub;
+  std::vector<std::string> required;
+  std::vector<std::string> optional;
+  std::vector<std::string> flags;
+};
+
+const std::vector<Shape>& shapes() {
+  static const std::vector<Shape> all = {
+      {"version", "", {}, {}, {}},
+      {"store", "inspect", {"--store"}, {}, {}},
+      {"group", "list", {"--port"}, {}, {}},
+      {"group", "show", {"--port", "--group-seed"}, {}, {}},
+      {"group",
+       "create",
+       {"--port", "--group-seed"},
+       {"--paths", "--buckets", "--min-active", "--generation", "--multipath-set-seed"},
+       {}},
+      {"member", "add", {"--port", "--group-seed", "--member-index"}, {"--generation"}, {}},
+      {"member", "remove", {"--port", "--group-seed", "--member-index"}, {}, {}},
+      {"member", "disable", {"--port", "--group-seed", "--member-index"}, {}, {}},
+      {"member", "enable", {"--port", "--group-seed", "--member-index"}, {}, {}},
+      {"member", "revalidate", {"--port", "--group-seed"}, {"--paths", "--generation"}, {}},
+      {"rebalance", "", {"--port", "--group-seed"}, {"--paths", "--generation"}, {}},
+      {"explain",
+       "",
+       {"--port", "--group-seed"},
+       {"--member-index", "--bucket"},
+       {"--last-rebalance", "--authority"}},
+      {"snapshot", "", {"--port", "--group-seed"}, {}, {}},
+      {"diff", "", {"--port", "--group-seed"}, {}, {}},
+  };
+  return all;
+}
+
+struct Range {
+  const char* option;
+  std::uint64_t minimum;
+  std::uint64_t maximum;
+};
+
+constexpr std::uint64_t kMemberSeedBase = 2000;
+constexpr std::uint64_t kPathSeedBase = 1000;
+constexpr std::uint64_t kAny = 0xFFFFFFFFFFFFFFFFull;
+
+constexpr std::array<Range, 9> kRanges = {{
+    {"--port", 1, 65535},
+    {"--group-seed", 0, kAny},
+    {"--paths", 0, ecmp::kAbsoluteMaxBuckets},
+    {"--buckets", 1, ecmp::kAbsoluteMaxBuckets},
+    {"--min-active", 0, 0xFFFFFFFFull},
+    {"--generation", 0, kAny},
+    {"--multipath-set-seed", 0, kAny},
+    {"--member-index", 0, kAny - kMemberSeedBase},
+    {"--bucket", 0, 0xFFFFFFFFull},
+}};
+
+// Returns an empty string when the arguments fit the command, or what is wrong.
+std::string check_command(const std::vector<std::string>& arguments) {
+  const std::string sub = arguments.size() > 1 ? arguments[1] : "";
+  const Shape* shape = nullptr;
+  bool known = false;
+  for (const Shape& candidate : shapes()) {
+    if (candidate.command == arguments[0]) {
+      known = true;
+      if (candidate.sub.empty() || candidate.sub == sub) {
+        shape = &candidate;
+        break;
+      }
+    }
+  }
+  if (shape == nullptr) {
+    return known ? "unknown_" + arguments[0] + "_command" : "unknown_command";
+  }
+  std::vector<std::string> options = shape->required;
+  options.insert(options.end(), shape->optional.begin(), shape->optional.end());
+  const bool connects = !shape->required.empty() && shape->required.front() == "--port";
+  if (connects) {
+    options.insert(options.end(), {"--publisher", "--boot"});
+  }
+  std::string problem = ecmp::app::check_arguments(arguments, shape->sub.empty() ? 1 : 2, options,
+                                                   shape->flags);
+  if (!problem.empty()) {
+    return problem;
+  }
+  for (const std::string& name : shape->required) {
+    if (!find_option(arguments, name).has_value()) {
+      return name == "--store" ? "store_required" : "missing_option:" + name;
+    }
+  }
+  for (const Range& range : kRanges) {
+    (void)option_u64(arguments, range.option, 0, range.minimum, range.maximum);
+  }
+  if (find_option(arguments, "--publisher").has_value() !=
+      find_option(arguments, "--boot").has_value()) {
+    return "publisher_and_boot_belong_together";
+  }
+  if (connects && find_option(arguments, "--publisher").has_value() &&
+      (!ecmp::PublisherId::parse(*find_option(arguments, "--publisher")).has_value() ||
+       !ecmp::WorkerBootId::parse(*find_option(arguments, "--boot")).has_value())) {
+    return "malformed publisher or boot identity";
+  }
+  if (arguments[0] == "explain" &&
+      (find_option(arguments, "--member-index").has_value() ? 1 : 0) +
+              (find_option(arguments, "--bucket").has_value() ? 1 : 0) +
+              (has_flag(arguments, "--last-rebalance") ? 1 : 0) +
+              (has_flag(arguments, "--authority") ? 1 : 0) >
+          1) {
+    return "one subject to explain at a time";
+  }
+  return {};
+}
+
+// The coordinator fences a boot for the rest of the epoch when its session ends, so
+// every command that registers is an incarnation of its own.
+ecmp::WorkerBootId fresh_boot() {
+  std::random_device entropy;
+  std::array<std::uint8_t, ecmp::WorkerBootId::kByteCount> raw{};
+  for (std::uint8_t& byte : raw) {
+    byte = static_cast<std::uint8_t>(entropy() & 0xFFu);
+  }
+  raw[0] = static_cast<std::uint8_t>(raw[0] | 1u);  // never nil
+  return ecmp::WorkerBootId::from_bytes(raw);
 }
 
 struct Session {
@@ -44,18 +183,15 @@ struct Session {
   ecmp::ECMPGroupId group;
   ecmp::GroupKey key;
   ecmp::AuthorityContext authority;
-  ecmp::CoordinatorEpoch epoch;
 };
 
-std::optional<Session> open_session(const std::vector<std::string>& arguments, std::string& error) {
+// A command that only reads does not register: the end of a registered session fences
+// the boot and takes the live authority from the groups that are bound to it.
+std::optional<Session> open_session(const std::vector<std::string>& arguments, bool registers,
+                                    std::string& error) {
   Session session;
-  const std::uint64_t port = option_u64(arguments, "--port", 0);
-  if (port == 0 || port > 65535) {
-    error = "a coordinator port is required";
-    return std::nullopt;
-  }
-  std::optional<ecmp::EcmpClient> client =
-      ecmp::EcmpClient::connect("127.0.0.1", static_cast<std::uint16_t>(port), 5000, error);
+  std::optional<ecmp::EcmpClient> client = ecmp::EcmpClient::connect(
+      "127.0.0.1", static_cast<std::uint16_t>(option_u64(arguments, "--port", 0)), 5000, error);
   if (!client.has_value()) {
     return std::nullopt;
   }
@@ -64,28 +200,19 @@ std::optional<Session> open_session(const std::vector<std::string>& arguments, s
   if (!session.client.hello(hello, error)) {
     return std::nullopt;
   }
-  session.epoch = hello.epoch;
   const std::uint64_t group_seed = option_u64(arguments, "--group-seed", 1);
   session.ids = ecmp::synthetic_ids(group_seed);
   session.group = ecmp::synthetic_group_id(group_seed);
   session.key = ecmp::synthetic_group_key(session.ids);
+  if (!registers) {
+    return session;
+  }
 
-  const std::string publisher_text = find_option(arguments, "--publisher").value_or("");
-  const std::string boot_text = find_option(arguments, "--boot").value_or("");
-  ecmp::PublisherId publisher;
-  ecmp::WorkerBootId boot;
-  if (!publisher_text.empty() && !boot_text.empty()) {
-    const auto parsed_publisher = ecmp::PublisherId::parse(publisher_text);
-    const auto parsed_boot = ecmp::WorkerBootId::parse(boot_text);
-    if (!parsed_publisher.has_value() || !parsed_boot.has_value()) {
-      error = "malformed publisher or boot identity";
-      return std::nullopt;
-    }
-    publisher = *parsed_publisher;
-    boot = *parsed_boot;
-  } else {
-    publisher = ecmp::synthetic_publisher_id(9001);
-    boot = ecmp::synthetic_boot_id(9001);
+  ecmp::PublisherId publisher = ecmp::synthetic_publisher_id(9001);
+  ecmp::WorkerBootId boot = fresh_boot();
+  if (find_option(arguments, "--publisher").has_value()) {
+    publisher = ecmp::PublisherId::parse(*find_option(arguments, "--publisher")).value();
+    boot = ecmp::WorkerBootId::parse(*find_option(arguments, "--boot")).value();
   }
   session.client.set_publisher(publisher);
   session.client.set_worker_boot(boot);
@@ -112,7 +239,8 @@ std::optional<Session> open_session(const std::vector<std::string>& arguments, s
   return session;
 }
 
-void print_result(const ecmp::MutationResult& result) {
+// Prints the answer and returns the exit code: a refusal is not a success.
+int print_result(const ecmp::MutationResult& result) {
   std::printf("outcome=%s\n", std::string(ecmp::to_string(result.outcome)).c_str());
   if (result.group.has_value()) {
     std::printf("group=%s lifecycle=%s currentness=%s\n", result.group->id.to_text().c_str(),
@@ -133,6 +261,7 @@ void print_result(const ecmp::MutationResult& result) {
   for (const ecmp::Condition& condition : result.conditions.entries()) {
     std::printf("condition=%s\n", condition.render().c_str());
   }
+  return ecmp::is_acceptance(result.outcome) ? 0 : 1;
 }
 
 std::vector<ecmp::MemberSpec> members_from(const std::vector<std::string>& arguments,
@@ -140,7 +269,8 @@ std::vector<ecmp::MemberSpec> members_from(const std::vector<std::string>& argum
   const std::uint64_t paths = option_u64(arguments, "--paths", 4);
   const std::uint64_t generation = option_u64(arguments, "--generation", 1);
   return ecmp::synthetic_members(ids, static_cast<std::uint32_t>(paths),
-                                 ecmp::PathAuthorityGeneration::from_value(generation), 1000, 2000);
+                                 ecmp::PathAuthorityGeneration::from_value(generation),
+                                 kPathSeedBase, kMemberSeedBase);
 }
 
 int command_version() {
@@ -150,10 +280,6 @@ int command_version() {
 
 int command_store_inspect(const std::vector<std::string>& arguments) {
   const std::optional<std::string> store = find_option(arguments, "--store");
-  if (!store.has_value()) {
-    std::printf("ECMP_CLI_ERROR detail=store_required\n");
-    return 2;
-  }
   const ecmp::UnknownPathAuthorityView path_view;
   const ecmp::UnknownMultipathSetView multipath_view;
   ecmp::EcmpGovernor governor(ecmp::GovernorLimits{}, ecmp::CoordinatorEpoch::from_value(1),
@@ -218,15 +344,16 @@ int command_group(Session& active, const std::vector<std::string>& arguments, st
     request.cost_semantics = ecmp::synthetic_cost_semantics(active.ids, 1);
     request.hash_domain = active.ids.hash_domain;
     request.provenance = active.ids.provenance;
-    request.bucket_count = *ecmp::BucketCount::make(
-        static_cast<std::uint32_t>(option_u64(arguments, "--buckets", 64)));
+    request.bucket_count =
+        ecmp::BucketCount::make(static_cast<std::uint32_t>(option_u64(arguments, "--buckets", 64)))
+            .value();
     request.min_active_members =
         static_cast<std::uint32_t>(option_u64(arguments, "--min-active", 2));
     request.members = members_from(arguments, active.ids);
-    const std::uint64_t multipath_seed = option_u64(arguments, "--multipath-set-seed", 0);
-    if (multipath_seed != 0) {
+    if (find_option(arguments, "--multipath-set-seed").has_value()) {
       request.source = ecmp::MembershipSource::MULTIPATH_FABRIC;
-      request.multipath_set = ecmp::synthetic_multipath_set_id(multipath_seed);
+      request.multipath_set = ecmp::synthetic_multipath_set_id(
+          option_u64(arguments, "--multipath-set-seed", 0));
       request.multipath_generation = ecmp::MultipathSetGeneration::from_value(1);
     }
     ecmp::MutationResult result;
@@ -234,8 +361,7 @@ int command_group(Session& active, const std::vector<std::string>& arguments, st
       std::printf("ECMP_CLI_ERROR detail=%s\n", error.c_str());
       return 1;
     }
-    print_result(result);
-    return 0;
+    return print_result(result);
   }
   if (sub == "show") {
     ecmp::SnapshotResponseBody body;
@@ -245,7 +371,7 @@ int command_group(Session& active, const std::vector<std::string>& arguments, st
     }
     std::printf("found=%d\n", body.found ? 1 : 0);
     if (!body.found) {
-      return 0;
+      return 1;
     }
     std::printf("group=%s lifecycle=%s currentness=%s source=%s\n",
                 body.snapshot.id.to_text().c_str(),
@@ -272,8 +398,8 @@ int command_group(Session& active, const std::vector<std::string>& arguments, st
                   static_cast<unsigned long long>(record.path_authority.value()),
                   body.snapshot.assignment.owned_bucket_count(record.member));
     }
-    for (std::uint32_t bucket = 0; bucket < body.snapshot.bucket_count.value(); ++bucket) {
-      std::printf("bucket=%u owner=%s\n", bucket,
+    for (std::size_t bucket = 0; bucket < body.snapshot.assignment.owners.size(); ++bucket) {
+      std::printf("bucket=%u owner=%s\n", static_cast<unsigned>(bucket),
                   body.snapshot.assignment.owners[bucket].is_nil()
                       ? "-"
                       : body.snapshot.assignment.owners[bucket].to_text().c_str());
@@ -287,7 +413,7 @@ int command_group(Session& active, const std::vector<std::string>& arguments, st
 int command_member(Session& active, const std::vector<std::string>& arguments, std::string& error) {
   const std::string sub = arguments.size() > 1 ? arguments[1] : "";
   const std::uint64_t index = option_u64(arguments, "--member-index", 0);
-  const ecmp::ECMPMemberId member = ecmp::synthetic_member_id(2000 + index);
+  const ecmp::ECMPMemberId member = ecmp::synthetic_member_id(kMemberSeedBase + index);
   ecmp::MutationResult result;
   bool ok = false;
   if (sub == "add") {
@@ -295,7 +421,7 @@ int command_member(Session& active, const std::vector<std::string>& arguments, s
     request.authority = active.authority;
     request.group = active.group;
     request.member = ecmp::synthetic_member_spec(
-        active.ids, 2000 + index, 1000 + index,
+        active.ids, kMemberSeedBase + index, kPathSeedBase + index,
         ecmp::PathAuthorityGeneration::from_value(option_u64(arguments, "--generation", 1)));
     ok = active.client.add_member(request, result, error);
   } else if (sub == "remove") {
@@ -318,7 +444,7 @@ int command_member(Session& active, const std::vector<std::string>& arguments, s
     const std::uint64_t paths = option_u64(arguments, "--paths", 4);
     for (std::uint64_t position = 0; position < paths; ++position) {
       ecmp::MemberRevalidation update;
-      update.member = ecmp::synthetic_member_id(2000 + position);
+      update.member = ecmp::synthetic_member_id(kMemberSeedBase + position);
       update.path_authority =
           ecmp::PathAuthorityGeneration::from_value(option_u64(arguments, "--generation", 1));
       request.members.push_back(update);
@@ -332,35 +458,31 @@ int command_member(Session& active, const std::vector<std::string>& arguments, s
     std::printf("ECMP_CLI_ERROR detail=%s\n", error.c_str());
     return 1;
   }
-  print_result(result);
-  return 0;
+  return print_result(result);
 }
 
-}  // namespace
-
-int main(int argc, char** argv) {
-  std::vector<std::string> arguments;
-  for (int index = 1; index < argc; ++index) {
-    arguments.emplace_back(argv[index]);
-  }
+int run(const std::vector<std::string>& arguments) {
   if (arguments.empty() || has_flag(arguments, "--help")) {
     usage();
     return arguments.empty() ? 2 : 0;
   }
   const std::string command = arguments[0];
   try {
+    const std::string problem = check_command(arguments);
+    if (!problem.empty()) {
+      std::printf("ECMP_CLI_ERROR detail=%s\n", problem.c_str());
+      return 2;
+    }
     if (command == "version") {
       return command_version();
     }
     if (command == "store") {
-      if (arguments.size() < 2 || arguments[1] != "inspect") {
-        std::printf("ECMP_CLI_ERROR detail=unknown_store_command\n");
-        return 2;
-      }
       return command_store_inspect(arguments);
     }
     std::string error;
-    std::optional<Session> session = open_session(arguments, error);
+    const bool registers = (command == "group" && arguments[1] == "create") ||
+                           command == "member" || command == "rebalance";
+    std::optional<Session> session = open_session(arguments, registers, error);
     if (!session.has_value()) {
       std::printf("ECMP_CLI_ERROR detail=%s\n", error.c_str());
       return 1;
@@ -383,9 +505,8 @@ int main(int argc, char** argv) {
         std::printf("ECMP_CLI_ERROR detail=%s\n", error.c_str());
         return 1;
       }
-      print_result(planned);
-      if (!planned.plan.has_value()) {
-        return 0;
+      if (print_result(planned) != 0 || !planned.plan.has_value()) {
+        return 1;
       }
       ecmp::RebalanceCommitRequest commit;
       commit.authority = active.authority;
@@ -396,8 +517,7 @@ int main(int argc, char** argv) {
         std::printf("ECMP_CLI_ERROR detail=%s\n", error.c_str());
         return 1;
       }
-      print_result(committed);
-      return 0;
+      return print_result(committed);
     }
     if (command == "explain" || command == "diff") {
       ecmp::ExplainRequest request;
@@ -409,7 +529,8 @@ int main(int argc, char** argv) {
         request.kind = ecmp::ExplainKind::AUTHORITY;
       } else if (find_option(arguments, "--member-index").has_value()) {
         request.kind = ecmp::ExplainKind::MEMBER;
-        request.member = ecmp::synthetic_member_id(2000 + option_u64(arguments, "--member-index", 0));
+        request.member = ecmp::synthetic_member_id(
+            kMemberSeedBase + option_u64(arguments, "--member-index", 0));
       } else if (find_option(arguments, "--bucket").has_value()) {
         request.kind = ecmp::ExplainKind::BUCKET;
         request.bucket = ecmp::BucketId::from_value(
@@ -422,7 +543,7 @@ int main(int argc, char** argv) {
       }
       std::printf("found=%d\n", body.found ? 1 : 0);
       std::fputs(body.text.c_str(), stdout);
-      return 0;
+      return body.found ? 0 : 1;
     }
     if (command == "snapshot") {
       ecmp::SnapshotResponseBody body;
@@ -434,7 +555,7 @@ int main(int argc, char** argv) {
                   body.found ? 1 : 0, body.snapshot.semantic_digest.to_text().c_str(),
                   body.snapshot.assignment_digest.to_text().c_str(),
                   body.snapshot.membership_digest.to_text().c_str());
-      return 0;
+      return body.found ? 0 : 1;
     }
     std::printf("ECMP_CLI_ERROR detail=unknown_command\n");
     return 2;
@@ -442,4 +563,19 @@ int main(int argc, char** argv) {
     std::printf("ECMP_CLI_ERROR detail=exception:%s\n", exception.what());
     return 1;
   }
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  std::vector<std::string> arguments;
+  for (int index = 1; index < argc; ++index) {
+    arguments.emplace_back(argv[index]);
+  }
+  const int code = run(arguments);
+  if (std::fflush(stdout) != 0 || std::ferror(stdout) != 0) {
+    std::fputs("ECMP_CLI_ERROR detail=output_not_written\n", stderr);
+    return code == 0 ? 1 : code;
+  }
+  return code;
 }

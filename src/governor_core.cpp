@@ -317,7 +317,8 @@ std::optional<Outcome> refresh_group(GovernorState& state, GroupState& group,
     inputs.declared = entry.record.declared;
     inputs.administratively_enabled = entry.record.administratively_enabled;
     inputs.upstream_current = entry.upstream_current();
-    inputs.retired = false;
+    inputs.retired = context.event == GroupEvent::RETIRE ||
+                     group.lifecycle == GroupLifecycle::RETIRED;
     entry.record.state = derive_member_state(inputs);
   }
 
@@ -336,7 +337,8 @@ std::optional<Outcome> refresh_group(GovernorState& state, GroupState& group,
 
   if (context.recompute_assignment) {
     const RebalanceComputation computed =
-        compute_rebalance(group.assignment, active, group.bucket_count);
+        compute_rebalance(group.assignment, context.assignment_members.value_or(active),
+                          group.bucket_count);
     if (!(computed.assignment.owners == group.assignment.owners)) {
       const auto next = group.assignment_generation.next();
       if (!next.has_value()) {
@@ -348,7 +350,7 @@ std::optional<Outcome> refresh_group(GovernorState& state, GroupState& group,
     }
     if (!computed.moves.empty()) {
       RebalanceRecord record;
-      record.plan = group.plan.has_value() ? group.plan->plan : RebalancePlanId{};
+      record.plan = context.plan.value_or(RebalancePlanId{});
       record.reason = context.reason;
       record.from_membership = membership_before;
       record.to_membership = group.membership_generation;
@@ -402,7 +404,7 @@ std::optional<Outcome> refresh_group(GovernorState& state, GroupState& group,
                                ? group.last_rebalance->moves.size()
                                : 0;
     entry.plan = group.plan.has_value() ? std::optional<RebalancePlanId>(group.plan->plan)
-                                        : std::nullopt;
+                                        : context.plan;
     entry.membership_digest = compute_membership_digest(group);
     entry.assignment_digest = group.assignment.digest();
     group.history.push_back(std::move(entry));

@@ -14,6 +14,58 @@ namespace ecmp {
 using detail::GroupState;
 using detail::GovernorState;
 
+namespace {
+
+// Every group bound to a fenced incarnation keeps its durable definition and bucket
+// map but loses its live authority until it is explicitly revalidated.
+void fence_groups_of(GovernorState& state, const PublisherId& publisher,
+                     const WorkerBootId& worker_boot) {
+  const auto owned = state.authority_index.find(publisher);
+  if (owned != state.authority_index.end()) {
+    const std::set<ECMPGroupId> dependents = owned->second;
+    for (const ECMPGroupId& id : dependents) {
+      const auto group_it = state.groups.find(id);
+      if (group_it == state.groups.end()) {
+        continue;
+      }
+      GroupState& group = group_it->second;
+      if (!(group.authority_boot == worker_boot)) {
+        continue;
+      }
+      if (is_administratively_closed(group.lifecycle)) {
+        continue;
+      }
+      group.currentness.add(CurrentnessCause::FENCED_PUBLISHER);
+      group.currentness.add(CurrentnessCause::REVALIDATION_REQUIRED);
+      group.plan.reset();
+      for (detail::MemberEntry& member : group.members) {
+        member.path_authority_current = false;
+        member.path_authority_authorized = false;
+        member.multipath_current = false;
+        member.cost_current = false;
+      }
+      detail::RefreshContext context;
+      context.reason = ChangeReason::EPOCH_INVALIDATION;
+      context.event = GroupEvent::INVALIDATE_EPOCH;
+      context.publisher = publisher;
+      context.worker_boot = worker_boot;
+      context.epoch = state.epoch;
+      context.bind_authority = false;
+      context.recompute_assignment = false;
+      ConditionList ignored(state.limits.max_explanation_entries);
+      (void)detail::refresh_group(state, group, context, ignored);
+    }
+  }
+}
+
+[[nodiscard]] std::string render_move(const BucketMove& move) {
+  return std::string(to_string(move.reason)) +
+         " from=" + (move.from.is_nil() ? std::string("-") : move.from.to_text()) +
+         " to=" + (move.to.is_nil() ? std::string("-") : move.to.to_text());
+}
+
+}  // namespace
+
 EcmpGovernor::EcmpGovernor(GovernorLimits limits, CoordinatorEpoch epoch,
                            const IPathAuthorityView* path_authority,
                            const IMultipathSetView* multipath)
@@ -150,7 +202,9 @@ Outcome EcmpGovernor::register_publisher(CoordinatorEpoch epoch,
                                       state.fenced_boots.size(), state.limits.max_publishers));
         return Outcome::RESOURCE_LIMIT;
       }
-      state.fenced_boots.insert(existing->second.registration.worker_boot);
+      const WorkerBootId superseded = existing->second.registration.worker_boot;
+      state.fenced_boots.insert(superseded);
+      fence_groups_of(state, registration.publisher, superseded);
     }
   } else if (state.publishers.size() >= state.limits.max_publishers) {
     conditions.add(make_condition(ConditionCode::PUBLISHER_LIMIT, "publishers",
@@ -172,51 +226,15 @@ Outcome EcmpGovernor::fence_publisher(const PublisherId& publisher, const Worker
     conditions.add(make_condition(ConditionCode::MALFORMED_IDENTITY, "publisher"));
     return Outcome::MALFORMED_REQUEST;
   }
+  // Recorded whatever the table holds: a fence that is dropped lets the boot return.
+  state.fenced_boots.insert(worker_boot);
   const auto it = state.publishers.find(publisher);
   if (it == state.publishers.end() || !(it->second.registration.worker_boot == worker_boot)) {
     conditions.add(make_condition(ConditionCode::WORKER_FENCED, "worker_boot"));
     return Outcome::FENCED;
   }
   state.publishers.erase(it);
-  if (state.fenced_boots.size() < state.limits.max_publishers) {
-    state.fenced_boots.insert(worker_boot);
-  }
-  const auto owned = state.authority_index.find(publisher);
-  if (owned != state.authority_index.end()) {
-    const std::set<ECMPGroupId> dependents = owned->second;
-    for (const ECMPGroupId& id : dependents) {
-      const auto group_it = state.groups.find(id);
-      if (group_it == state.groups.end()) {
-        continue;
-      }
-      GroupState& group = group_it->second;
-      if (!(group.authority_boot == worker_boot)) {
-        continue;
-      }
-      if (is_administratively_closed(group.lifecycle)) {
-        continue;
-      }
-      group.currentness.add(CurrentnessCause::FENCED_PUBLISHER);
-      group.currentness.add(CurrentnessCause::REVALIDATION_REQUIRED);
-      group.plan.reset();
-      for (detail::MemberEntry& member : group.members) {
-        member.path_authority_current = false;
-        member.path_authority_authorized = false;
-        member.multipath_current = false;
-        member.cost_current = false;
-      }
-      detail::RefreshContext context;
-      context.reason = ChangeReason::EPOCH_INVALIDATION;
-      context.event = GroupEvent::INVALIDATE_EPOCH;
-      context.publisher = publisher;
-      context.worker_boot = worker_boot;
-      context.epoch = state.epoch;
-      context.bind_authority = false;
-      context.recompute_assignment = false;
-      ConditionList ignored(state.limits.max_explanation_entries);
-      (void)detail::refresh_group(state, group, context, ignored);
-    }
-  }
+  fence_groups_of(state, publisher, worker_boot);
   return Outcome::FENCED;
 }
 
@@ -371,7 +389,11 @@ Explanation EcmpGovernor::explain_group(const ECMPGroupId& group_id) const {
     }
   }
   if (group->plan.has_value()) {
-    explanation.add(make_condition(ConditionCode::PLAN_STALE, "pending_plan",
+    const bool committable = group->plan->from_membership == group->membership_generation &&
+                             group->plan->from_assignment == group->assignment_generation &&
+                             group->plan->from_authority == group->authority_generation;
+    explanation.add(make_condition(committable ? ConditionCode::NONE : ConditionCode::PLAN_STALE,
+                                   "pending_plan",
                                    group->plan->from_membership.value(),
                                    group->plan->from_assignment.value()));
   }
@@ -420,6 +442,16 @@ Explanation EcmpGovernor::explain_member(const ECMPGroupId& group_id,
                                  record.member_generation.value()));
   explanation.add(make_condition(ConditionCode::NONE, "owned_buckets",
                                  group->assignment.owned_bucket_count(record.member)));
+  if (!record.declared) {
+    explanation.add(make_condition(ConditionCode::MEMBER_WITHDRAWN, member.to_text()));
+  }
+  if (!group->currentness.authority_current()) {
+    // The group itself has no live authority, which no member can make up for.
+    for (const CurrentnessCause cause : group->currentness.causes()) {
+      explanation.add(make_condition(ConditionCode::REVALIDATION_REQUIRED,
+                                     std::string(to_string(cause))));
+    }
+  }
   if (!record.administratively_enabled) {
     explanation.add(make_condition(ConditionCode::MEMBER_DISABLED, member.to_text()));
   }
@@ -427,7 +459,7 @@ Explanation EcmpGovernor::explain_member(const ECMPGroupId& group_id,
     explanation.add(make_condition(ConditionCode::PATH_AUTHORITY_STALE, record.path.to_text(),
                                    record.path_authority.value()));
   }
-  if (!entry->multipath_current) {
+  if (!entry->multipath_current && group->source == MembershipSource::MULTIPATH_FABRIC) {
     explanation.add(make_condition(ConditionCode::MULTIPATH_SET_STALE, record.path.to_text()));
   }
   if (!entry->cost_current) {
@@ -455,15 +487,15 @@ Explanation EcmpGovernor::explain_bucket(const ECMPGroupId& group_id, BucketId b
   if (owner.is_nil()) {
     explanation.add(make_condition(ConditionCode::ASSIGNMENT_UNASSIGNED_BUCKET, "bucket",
                                    bucket.value()));
-    return explanation;
+  } else {
+    explanation.add(
+        make_condition(ConditionCode::NONE, "owner=" + owner.to_text(), bucket.value()));
   }
-  explanation.add(make_condition(ConditionCode::NONE, "owner", bucket.value()));
   if (group->last_rebalance.has_value()) {
     for (const BucketMove& move : group->last_rebalance->moves) {
       if (move.bucket == bucket) {
         explanation.add(make_condition(
-            ConditionCode::NONE, std::string("last_move=") + std::string(to_string(move.reason)),
-            move.from.is_nil() ? 0 : 1, 1));
+            ConditionCode::NONE, "last_move=" + render_move(move), move.from.is_nil() ? 0 : 1, 1));
         break;
       }
     }
@@ -493,9 +525,11 @@ Explanation EcmpGovernor::explain_last_rebalance(const ECMPGroupId& group_id) co
                                  record.from_membership.value(), record.to_membership.value()));
   explanation.add(make_condition(ConditionCode::NONE, "from_assignment",
                                  record.from_assignment.value(), record.to_assignment.value()));
+  if (!record.plan.is_nil()) {
+    explanation.add(make_condition(ConditionCode::NONE, "plan=" + record.plan.to_text()));
+  }
   for (const BucketMove& move : record.moves) {
-    explanation.add(make_condition(ConditionCode::NONE,
-                                   std::string("move:") + std::string(to_string(move.reason)),
+    explanation.add(make_condition(ConditionCode::NONE, "move:" + render_move(move),
                                    move.bucket.value(), 1));
   }
   return explanation;
